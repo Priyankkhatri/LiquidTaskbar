@@ -5,10 +5,10 @@ use std::sync::{Mutex, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
-    MonitorFromWindow, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
-    SRCCOPY,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
+    GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HDC, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY, SRCCOPY,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
@@ -223,6 +223,64 @@ pub fn start_debug_capture_bridge(hwnd_val: isize) {
             }
         }
     });
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorSummary {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub is_primary: bool,
+}
+
+pub fn list_monitors() -> Vec<MonitorSummary> {
+    unsafe extern "system" fn enum_mon_cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        lp: LPARAM,
+    ) -> BOOL {
+        let out = &mut *(lp.0 as *mut Vec<MonitorSummary>);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let r = mi.rcMonitor;
+            out.push(MonitorSummary {
+                left: r.left,
+                top: r.top,
+                width: r.right - r.left,
+                height: r.bottom - r.top,
+                is_primary: (mi.dwFlags & 1) != 0,
+            });
+        }
+        BOOL(1)
+    }
+    let mut monitors = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_mon_cb),
+            LPARAM(&mut monitors as *mut Vec<MonitorSummary> as isize),
+        );
+    }
+    monitors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_at_least_one_monitor() {
+        let mons = list_monitors();
+        assert!(!mons.is_empty());
+        assert!(mons.iter().any(|m| m.is_primary && m.width > 0 && m.height > 0));
+    }
 }
 
 #[derive(Serialize)]

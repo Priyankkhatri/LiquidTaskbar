@@ -6,6 +6,7 @@ import {
   BatteryFull,
   BatteryMedium,
   Bell,
+  Layers,
   LayoutGrid,
   Minus,
   Pin,
@@ -127,8 +128,18 @@ export default function App() {
 
   useEffect(() => {
     const onBlur = () => setCtxMenu(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setCtxMenu(null);
+        setCustomizerOpen(false);
+      }
+    };
     window.addEventListener("blur", onBlur);
-    return () => window.removeEventListener("blur", onBlur);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, []);
 
   useEffect(() => {
@@ -246,14 +257,16 @@ export default function App() {
     const itemStep = Math.max(38, Math.round(theme.dockHeight * 0.6) + 10);
     const appSpace = Math.max(1, apps.length) * itemStep;
     const mediaSpace = theme.showMediaControls ? 96 : 0;
+    const taskViewSpace = theme.showTaskView ? 38 : 0;
     const statsSpace = theme.showSystemStats ? 58 : 0;
     const traySpace = sys.hasBattery ? 305 : 245;
-    const base = appSpace + mediaSpace + statsSpace + traySpace + 92;
+    const base = appSpace + mediaSpace + taskViewSpace + statsSpace + traySpace + 92;
     return customizerOpen ? Math.max(base, 640) : base;
   }, [
     apps.length,
     theme.dockHeight,
     theme.showMediaControls,
+    theme.showTaskView,
     theme.showSystemStats,
     sys.hasBattery,
     customizerOpen,
@@ -499,6 +512,19 @@ export default function App() {
           <LayoutGrid size={16} />
         </motion.button>
 
+        {theme.showTaskView && (
+          <motion.button
+            type="button"
+            className="dock-utility-btn"
+            whileHover={{ scale: 1.08 }}
+            whileTap={{ scale: 0.9 }}
+            onClick={() => invoke("open_task_view").catch(() => {})}
+            title="Task View (Win+Tab)"
+          >
+            <Layers size={15} />
+          </motion.button>
+        )}
+
         <div className="dock-divider" />
 
         <div className="dock-apps">
@@ -617,7 +643,7 @@ export default function App() {
             title="Click: Notifications | Double-click: Date & Time Settings"
           >
             <span className="clock-time">{timeText}</span>
-            <span className="clock-date">{dateText}</span>
+            {theme.showDate && <span className="clock-date">{dateText}</span>}
           </button>
 
           <motion.button

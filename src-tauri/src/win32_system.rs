@@ -6,6 +6,7 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_A,
     VK_D, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_N,
@@ -244,4 +245,47 @@ pub fn set_run_at_startup(enable: bool) -> bool {
             .output();
     }
     get_run_at_startup()
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryMetrics {
+    pub memory_load_percent: u32,
+    pub used_gb: f32,
+    pub total_gb: f32,
+}
+
+pub fn get_memory_metrics() -> MemoryMetrics {
+    unsafe {
+        let mut ms = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if GlobalMemoryStatusEx(&mut ms).is_ok() {
+            let total_gb = (ms.ullTotalPhys as f64 / 1_073_741_824.0) as f32;
+            let avail_gb = (ms.ullAvailPhys as f64 / 1_073_741_824.0) as f32;
+            return MemoryMetrics {
+                memory_load_percent: ms.dwMemoryLoad,
+                used_gb: (total_gb - avail_gb).max(0.0),
+                total_gb,
+            };
+        }
+    }
+    MemoryMetrics {
+        memory_load_percent: 0,
+        used_gb: 0.0,
+        total_gb: 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_metrics_are_valid() {
+        let m = get_memory_metrics();
+        assert!(m.total_gb > 0.0);
+        assert!(m.memory_load_percent <= 100);
+    }
 }

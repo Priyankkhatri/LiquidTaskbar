@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "typecheck": "tsc --noEmit",
+    "check": "tsc --noEmit && vite build",
     "tauri": "tauri"
   },
   "keywords": [],

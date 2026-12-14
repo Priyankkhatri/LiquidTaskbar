@@ -268,7 +268,7 @@ export default function App() {
   useEffect(() => {
     invoke("configure_dock", {
       mode: theme.dockMode,
-      edge: "bottom",
+      edge: theme.dockEdge,
       width: dockWidth,
       height: windowHeight,
       dockHeight: theme.dockHeight,
@@ -276,6 +276,7 @@ export default function App() {
     }).catch(() => {});
   }, [
     theme.dockMode,
+    theme.dockEdge,
     theme.dockHeight,
     theme.marginBottom,
     theme.hideNativeTaskbar,
@@ -489,7 +490,11 @@ export default function App() {
           whileHover={{ scale: 1.08 }}
           whileTap={{ scale: 0.9 }}
           onClick={() => invoke("open_start_menu").catch(() => {})}
-          title="Start Menu"
+          onContextMenu={(e) => {
+            e.preventDefault();
+            invoke("open_search").catch(() => {});
+          }}
+          title="Click: Start Menu | Right-click: Windows Search"
         >
           <LayoutGrid size={16} />
         </motion.button>
@@ -552,7 +557,11 @@ export default function App() {
               type="button"
               className="tray-icon-btn"
               onClick={() => invoke("open_quick_settings").catch(() => {})}
-              title={sys.wifiConnected ? "Network Connected (Quick Settings)" : "Disconnected"}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                invoke("open_ms_settings", { page: "network-wifi" }).catch(() => {});
+              }}
+              title={sys.wifiConnected ? "Click: Quick Settings | Right-click: Wi-Fi Settings" : "Disconnected"}
             >
               {sys.wifiConnected ? <Wifi size={15} /> : <WifiOff size={15} />}
             </button>
@@ -588,7 +597,11 @@ export default function App() {
                 type="button"
                 className="tray-battery-btn"
                 onClick={() => invoke("open_quick_settings").catch(() => {})}
-                title={`Battery: ${sys.batteryPercent}%${sys.isCharging ? " (Charging)" : ""}`}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  invoke("open_ms_settings", { page: "powersleep" }).catch(() => {});
+                }}
+                title={`Battery: ${sys.batteryPercent}%${sys.isCharging ? " (Charging)" : ""} | Right-click: Power Settings`}
               >
                 <BatteryIcon size={15} className={sys.isCharging ? "battery-charging" : ""} />
                 <span>{sys.batteryPercent}%</span>

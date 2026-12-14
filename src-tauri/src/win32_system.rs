@@ -181,6 +181,15 @@ pub fn open_notifications() {
     send_win_chord(VK_N);
 }
 
+pub fn open_ms_settings(page: &str) {
+    let uri = if page.is_empty() {
+        "ms-settings:".to_string()
+    } else {
+        format!("ms-settings:{}", page)
+    };
+    let _ = std::process::Command::new("explorer").arg(uri).spawn();
+}
+
 pub fn show_desktop() {
     send_win_chord(VK_D);
 }

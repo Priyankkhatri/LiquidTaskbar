@@ -66,8 +66,54 @@ def local_edge_contrast(rows, bpp, x0, x1, y0, y1):
     spread = (max(lumas) - min(lumas)) if lumas else 0.0
     return mean_g, max_g, spread
 
+def mean_rgb_and_chroma(rows, bpp, x0, x1, y0, y1):
+    rs = gs = bs = n = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            i = x * bpp
+            rs += rows[y][i]
+            gs += rows[y][i+1]
+            bs += rows[y][i+2]
+            n += 1
+    if n == 0:
+        return 0.0, 0.0, 0.0, 0.0
+    mr, mg, mb = rs / n, gs / n, bs / n
+    chroma = max(mr, mg, mb) - min(mr, mg, mb)
+    return mr, mg, mb, chroma
+
+base63 = r"D:\LiquidTaskbar\artifacts\hover-tests\stage6.3"
+if os.path.exists(os.path.join(base63, "teal-text-bare.png")):
+    print("\n=== Controlled Uniform Color + Known Text QA (stage6.3) ===")
+    # Derive icon-free glass windows directly from uniform teal-solid capture
+    sw, sh, sbpp, srows = read_png_rgb(os.path.join(base63, "teal-solid-webgl-acrylic.png"))
+    yc = sh // 2
+    # Center clear slot between running apps & media/divider; fallback if geometry changes
+    gx0, gx1 = min(sw - 30, max(20, int(sw * 0.505))), min(sw - 18, max(28, int(sw * 0.532)))
+    lx0, lx1 = 26, 44
+    rx0, rx1 = sw - 54, sw - 36
+    for sc in ["teal-text", "coral-text", "teal-solid"]:
+        bare_p = os.path.join(base63, f"{sc}-bare.png")
+        w, h, bpp, bare_rows = read_png_rgb(bare_p)
+        g_bare, _, _ = local_edge_contrast(bare_rows, bpp, gx0, gx1, yc - 9, yc + 9)
+        mr_b, mg_b, mb_b, chr_b = mean_rgb_and_chroma(bare_rows, bpp, gx0, gx1, yc - 9, yc + 9)
+        print(f"\nScenario: {sc} | behindDock bare grad={g_bare:5.2f} RGB=({mr_b:.1f},{mg_b:.1f},{mb_b:.1f}) chroma={chr_b:.1f}")
+        for tag in ["webgl-none", "webgl-acrylic", "canvas"]:
+            p = os.path.join(base63, f"{sc}-{tag}.png")
+            if not os.path.exists(p): continue
+            w2, h2, bpp2, rows = read_png_rgb(p)
+            g_before, _, _ = local_edge_contrast(rows, bpp2, gx0, gx1, 2, 13)
+            g_ctr, _, _ = local_edge_contrast(rows, bpp2, gx0, gx1, yc - 9, yc + 9)
+            g_top, _, _ = local_edge_contrast(rows, bpp2, gx0, gx1, 17, 25)
+            g_bot, _, _ = local_edge_contrast(rows, bpp2, gx0, gx1, h2 - 23, h2 - 15)
+            g_lcap, _, _ = local_edge_contrast(rows, bpp2, lx0, lx1, yc - 8, yc + 8)
+            g_rcap, _, _ = local_edge_contrast(rows, bpp2, rx0, rx1, yc - 8, yc + 8)
+            mr, mg, mb, chr_c = mean_rgb_and_chroma(rows, bpp2, gx0, gx1, yc - 9, yc + 9)
+            sup_vs_behind = (1.0 - g_ctr / max(1e-6, g_bare)) * 100.0 if g_bare > 0.5 else 0.0
+            chroma_pct = (chr_c / max(1e-6, chr_b)) * 100.0 if chr_b > 1.0 else 100.0
+            print(f"  {tag:14s} | before={g_before:5.2f} center={g_ctr:5.2f} (sup={sup_vs_behind:5.1f}%) | topM={g_top:5.2f} botM={g_bot:5.2f} lCap={g_lcap:5.2f} rCap={g_rcap:5.2f} | RGB=({mr:.1f},{mg:.1f},{mb:.1f}) chromaRetained={chroma_pct:5.1f}%")
+
 base = r"D:\LiquidTaskbar\artifacts\hover-tests\stage6.2"
-print("=== Stage 6.3 Controlled Text-Edge Contrast Separation ===")
+print("\n=== App-Text QA (stage6.2) ===")
 # Measure clean empty gaps: above dock (y=2..12), center clear slot between Apps divider and Media (x=mid-42..mid+18), curved meniscus (y=18..25)
 for sc in ["06-dark-text-app", "07-bright-text-app"]:
     print(f"\nScenario: {sc}")

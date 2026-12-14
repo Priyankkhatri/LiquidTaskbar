@@ -3,7 +3,9 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, GetHandleInformation, BOOL, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0,
+};
 use windows::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
     CTRL_SHUTDOWN_EVENT,
@@ -82,6 +84,7 @@ fn parse_rect(s: &str) -> Option<RECT> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut parent_pid: Option<u32> = None;
+    let mut parent_handle_raw: Option<isize> = None;
     let mut stop_event_name: Option<String> = None;
     let mut work_area: Option<RECT> = None;
 
@@ -90,6 +93,10 @@ fn main() {
         match args[i].as_str() {
             "--pid" if i + 1 < args.len() => {
                 parent_pid = args[i + 1].parse::<u32>().ok();
+                i += 2;
+            }
+            "--parent-handle" if i + 1 < args.len() => {
+                parent_handle_raw = args[i + 1].parse::<isize>().ok();
                 i += 2;
             }
             "--work-area" if i + 1 < args.len() => {
@@ -109,15 +116,32 @@ fn main() {
         let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
     }
 
-    let Some(pid) = parent_pid else {
+    if parent_pid.is_none() && parent_handle_raw.is_none() {
         return;
-    };
+    }
 
     unsafe {
-        let Ok(proc_handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
-            // Main process is already gone before watchdog opened its handle -> recover immediately
-            recover_taskbar_and_workarea();
-            return;
+        let mut proc_handle: Option<HANDLE> = None;
+        if let Some(raw) = parent_handle_raw {
+            if raw != 0 {
+                let candidate = HANDLE(raw as *mut c_void);
+                let mut flags = 0u32;
+                if GetHandleInformation(candidate, &mut flags).is_ok() {
+                    proc_handle = Some(candidate);
+                }
+            }
+        }
+        let proc_handle = match proc_handle {
+            Some(h) => h,
+            None => match parent_pid.and_then(|pid| OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok())
+            {
+                Some(h) => h,
+                None => {
+                    // Main process is already gone before watchdog opened its handle -> recover immediately
+                    recover_taskbar_and_workarea();
+                    return;
+                }
+            },
         };
 
         let stop_handle: Option<HANDLE> = stop_event_name.and_then(|name| {

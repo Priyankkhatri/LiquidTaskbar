@@ -1,14 +1,22 @@
 import { motion } from "framer-motion";
-import { X } from "lucide-react";
-import { DockMode, THEME_PRESETS, ThemeConfig } from "../types";
+import { RotateCcw, X } from "lucide-react";
+import { DEFAULT_THEME, DockMode, THEME_PRESETS, ThemeConfig } from "../types";
 
 interface Props {
   theme: ThemeConfig;
+  runAtStartup: boolean;
+  onToggleStartup: (enable: boolean) => void;
   onChange: (patch: Partial<ThemeConfig>) => void;
   onClose: () => void;
 }
 
-export function CustomizerPanel({ theme, onChange, onClose }: Props) {
+export function CustomizerPanel({
+  theme,
+  runAtStartup,
+  onToggleStartup,
+  onChange,
+  onClose,
+}: Props) {
   return (
     <motion.div
       className="customizer-drawer"
@@ -22,9 +30,19 @@ export function CustomizerPanel({ theme, onChange, onClose }: Props) {
           <div className="customizer-title">Liquid Glass Studio</div>
           <div className="customizer-sub">Live theme, Win32 shell & spring physics</div>
         </div>
-        <button type="button" className="icon-close-btn" onClick={onClose}>
-          <X size={15} />
-        </button>
+        <div style={{ display: "flex", gap: 6 }}>
+          <button
+            type="button"
+            className="icon-close-btn"
+            onClick={() => onChange(DEFAULT_THEME)}
+            title="Reset to Defaults"
+          >
+            <RotateCcw size={13} />
+          </button>
+          <button type="button" className="icon-close-btn" onClick={onClose} title="Close">
+            <X size={15} />
+          </button>
+        </div>
       </div>
 
       <div className="preset-row">
@@ -83,6 +101,15 @@ export function CustomizerPanel({ theme, onChange, onClose }: Props) {
             type="checkbox"
             checked={theme.excludeFromCapture}
             onChange={(e) => onChange({ excludeFromCapture: e.target.checked })}
+          />
+        </label>
+
+        <label className="control-toggle">
+          <span>Start with Windows</span>
+          <input
+            type="checkbox"
+            checked={runAtStartup}
+            onChange={(e) => onToggleStartup(e.target.checked)}
           />
         </label>
 

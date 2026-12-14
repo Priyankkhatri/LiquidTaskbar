@@ -133,6 +133,21 @@ fn set_exclude_from_capture(app: tauri::AppHandle, exclude: bool) {
     }
 }
 
+#[tauri::command]
+fn adjust_volume(delta: i32) {
+    win32_system::adjust_volume(delta);
+}
+
+#[tauri::command]
+fn get_run_at_startup() -> bool {
+    win32_system::get_run_at_startup()
+}
+
+#[tauri::command]
+fn set_run_at_startup(enable: bool) -> bool {
+    win32_system::set_run_at_startup(enable)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -153,7 +168,10 @@ pub fn run() {
             show_desktop,
             media_control,
             get_backdrop_sample,
-            set_exclude_from_capture
+            set_exclude_from_capture,
+            adjust_volume,
+            get_run_at_startup,
+            set_run_at_startup
         ])
         .setup(|app| {
             if let Some(hwnd) = get_main_hwnd(app.handle()) {

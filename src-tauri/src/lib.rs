@@ -268,6 +268,11 @@ pub fn run() {
                 #[cfg(debug_assertions)]
                 win32_shell::start_debug_capture_bridge(hwnd.0 as isize, app.handle().clone());
                 win32_shell::position_dock(hwnd, "floating", "bottom", 760, 62, 62, 10);
+                #[cfg(debug_assertions)]
+                if std::env::args().any(|a| a == "--debug-panic") {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    panic!("QA intentional main-thread panic unwind test");
+                }
             }
             Ok(())
         })

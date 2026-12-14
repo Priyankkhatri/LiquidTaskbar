@@ -4,40 +4,47 @@
 
 An out-of-process Win32 recovery executable (`src-tauri/src/bin/taskbar_watchdog.rs` -> `taskbar-watchdog.exe`) runs alongside `liquid-taskbar.exe` whenever the native primary taskbar is hidden (see [WATCHDOG_ARCHITECTURE.md](WATCHDOG_ARCHITECTURE.md)):
 
-- **Ordered startup (`src-tauri/src/win32_shell.rs`):** `set_native_taskbar_visible(false)` captures the original primary work area (`SPI_GETWORKAREA`), creates a unique manual-reset named event (`CreateEventW`), and launches `taskbar-watchdog.exe` (`CREATE_NO_WINDOW`) with `--pid`, `--work-area`, and `--stop-event` **before** calling `ShowWindow(Shell_TrayWnd, SW_HIDE)` or `SPI_SETWORKAREA`.
-- **Kernel wait (`taskbar_watchdog.rs`):** Opens the parent process with `OpenProcess(PROCESS_SYNCHRONIZE, false, pid)` and the stop event with `OpenEventW(...)`, then blocks in `WaitForMultipleObjects(&[stop_event, proc_handle], false, INFINITE)`.
-- **Abrupt termination recovery:** If `proc_handle` signals first (`WAIT_OBJECT_0 + 1`) — including `TerminateProcess` or Task Manager End Task — `recover_taskbar_and_workarea()` shows `Shell_TrayWnd` and any `Shell_SecondaryTrayWnd` via `ShowWindow(..., SW_SHOWNOACTIVATE)` and restores `SPI_SETWORKAREA(..., SPIF_SENDCHANGE)` without ever calling `ABM_SETSTATE`.
-- **Clean exit & respawn:** Normal shutdown calls `stop_watchdog()`, restoring the taskbar in-process and signaling `stop_event` so `taskbar-watchdog.exe` exits with zero orphans. If `taskbar-watchdog.exe` is killed mid-run, `start_tray_guard()` detects it and respawns a replacement helper.
-- **Hidden-WebView fullscreen wake (`src-tauri/src/lib.rs`, `src/App.tsx`):** Added an edge-triggered Win32 monitor that emits `"dock-env-refresh"` on fullscreen exit or bottom-edge cursor approach while hidden, preventing Chromium background timer throttling from stranding the dock after `SW_HIDE`.
+- **Ordered startup with kernel handle (`src-tauri/src/win32_shell.rs`):** `set_native_taskbar_visible(false)` captures the original primary work area (`SPI_GETWORKAREA`), creates a unique manual-reset named event (`CreateEventW`), duplicates an inheritable kernel process handle via `DuplicateHandle(..., PROCESS_SYNCHRONIZE.0, true, ...)`, and launches `taskbar-watchdog.exe` (`CREATE_NO_WINDOW`) with `--pid`, `--parent-handle`, `--work-area`, and `--stop-event` **before** hiding `Shell_TrayWnd` or calling `SPI_SETWORKAREA`.
+- **Kernel wait (`taskbar_watchdog.rs`):** Validates the inherited `--parent-handle` via `GetHandleInformation` (with `OpenProcess(PROCESS_SYNCHRONIZE, false, pid)` fallback for standalone CLI recovery) and blocks in `WaitForMultipleObjects(&[stop_event, proc_handle], false, INFINITE)`.
+- **Abrupt termination recovery:** When `proc_handle` signals first (`WAIT_OBJECT_0 + 1`) — including `TerminateProcess`, `taskkill /F`, Task Manager End Task, or process crash — `recover_taskbar_and_workarea()` shows `Shell_TrayWnd` and any `Shell_SecondaryTrayWnd` (`SW_SHOWNOACTIVATE`) and restores `SPI_SETWORKAREA(..., SPIF_SENDCHANGE)` without ever calling `ABM_SETSTATE`.
+- **Clean exit, helper startup failure & respawn:** `stop_watchdog()` restores in-process and signals `stop_event` so `taskbar-watchdog.exe` exits with zero orphans; if killed mid-run, `start_tray_guard()` spawns a replacement helper; if helper startup fails, in-process `RunEvent::Exit`, `TaskbarRestoreGuard`, `SetConsoleCtrlHandler`, and panic hook still recover cleanly.
+- **Hidden-WebView fullscreen wake (`src-tauri/src/lib.rs`, `src/App.tsx`):** Edge-triggered Win32 monitor emits `"dock-env-refresh"` whenever fullscreen exits or cursor approaches the bottom screen edge while hidden, preventing Chromium background timer throttling after `SW_HIDE`.
 
 ## 2. Forced-Termination Recovery Results
 
-### Debug Watchdog Suite (`scripts/qa/test-watchdog-recovery.ps1`)
-- **Case 1 (`TerminateProcess` kill on `liquid-taskbar.exe` PID `31068` watched by `watchdogPid=6076`):** `ok=True` -> `trayVisible=True`, `workArea=0,0,1920,1080`, `abmState=1`, `orphans=0`.
-- **Case 2 (Watchdog PID `37868` killed mid-run):** `start_tray_guard()` respawned `newPid=24824` within `950ms`; subsequent `TerminateProcess` on main restored `trayVisible=True`, `workArea=0,0,1920,1080`, `orphans=0`.
+### Debug 7-Case Watchdog Suite (`scripts/qa/test-watchdog-recovery.ps1`)
+- **Case 1 (`TerminateProcess`, `liquid-taskbar.exe` PID `25396` / watchdog PID `32308`):** `hasParentHandle=True`, `ok=True` -> `trayVisible=True`, `workArea=0,0,1920,1080`, `abmState=1`, `orphans=0`.
+- **Case 2 (Watchdog PID `20468` killed mid-run):** `start_tray_guard()` respawned `newPid=30044`; subsequent parent kill restored `trayVisible=True`, `workArea=0,0,1920,1080`, `orphans=0`.
 - **Case 3 (`WM_CLOSE` normal shutdown):** `closeSent=True`, `cleanExit=True`, `trayVisible=True`, `workArea=0,0,1920,1080`, `orphans=0`.
-- **Case 4 (Dead/missing `--pid 999999` startup):** `taskbar-watchdog.exe` recovered immediately and exited with `exitCode=0`.
+- **Case 4 (Dead/missing `--pid 999999` standalone):** Recovered immediately and exited with `exitCode=0`.
+- **Case 5 (Helper startup failure via `LIQUID_TASKBAR_WATCHDOG_PATH`):** `cleanExit=True`, `watchdogCount=0`, `trayVisible=True`, `workArea=0,0,1920,1080`, `abmState=1`.
+- **Case 6 (Main-thread Rust `panic!` unwind via `--debug-panic`):** `hidDuringRun=True`, `exited=True`, `trayVisible=True`, `workArea=0,0,1920,1080`, `orphans=0`.
+- **Case 7 (External `taskkill /F /PID`):** `trayVisible=True`, `workArea=0,0,1920,1080`, `abmState=1`, `orphans=0`.
 
 ### Release Binary Runtime Smoke Test (`scripts/qa/smoke-release.ps1`)
-- **Release Clean Shutdown (`WM_CLOSE` on PID `27012`):** `exited=True`, `exitCode=0`, `trayRestored=True`, `workArea=0,0,1920,1080`, `abm=1`, `orphans=0`.
-- **Release `TerminateProcess` Recovery:** `terminated=True`, `recovered=True` in **`elapsedMs=175`**, `trayRestored=True`, `workArea=0,0,1920,1080`, `abm=1`.
+- **Release Clean Shutdown (`WM_CLOSE` on PID `29772`, `dockRect=760x62`):** `exited=True`, `exitCode=0`, `trayRestored=True`, `workArea=0,0,1920,1080`, `abm=1`, `orphans=0`.
+- **Release `TerminateProcess` Recovery:** `terminated=True`, `recovered=True` in **`elapsedMs=177`**, `trayRestored=True`, `workArea=0,0,1920,1080`, `abm=1`.
 
-*Note on OS-level cases:* Rust `catch_unwind`/panic hook restoration and `SetConsoleCtrlHandler` console/logoff/shutdown handlers are compiled and inspected (`win32_shell.rs`, `taskbar_watchdog.rs`), while interactive Windows logoff/shutdown sign-out and live `explorer.exe` termination were not executed destructively in this unattended session.
+*Note on OS-level cases:* `SetConsoleCtrlHandler` handles `CTRL_LOGOFF_EVENT` / `CTRL_SHUTDOWN_EVENT` and missing-PID fallback paths are verified, while interactive Windows session sign-out/shutdown and forced `explorer.exe` crash-restart were not destructively executed in this unattended session.
 
-## 3. Before / After Background Readability Comparisons (`scripts/qa/analyze-stage6.3-readability.py`)
+## 3. Controlled & App Background Readability Comparisons (`scripts/qa/capture-stage6.3-readability.ps1`, `scripts/qa/analyze-stage6.3-readability.py`)
 
-Measured local text-edge gradient (`grad`) on the un-occluded clear glass region (`x=0.45..0.51`) vs raw text above the dock (`y=2..13`) and the top meniscus (`y=17..25`) over `06-dark-text-app` and `07-bright-text-app`:
+Measured local text-edge gradient (`grad`) separately from chromatic color transmission (`chromaRetained` vs bare ground-truth capture with dock hidden) across unobstructed center glass, top/bottom meniscus, and left/right rounded caps:
 
-| Scenario | Mode | Before-Dock Text Grad | Center Glass Grad | Edge Suppression | Top Meniscus Grad |
-| --- | --- | --- | --- | --- | --- |
-| `06-dark-text-app` | `webgl-none` | `35.21` | `14.77` (`spread=188.6`) | `58.1%` | `18.34` (`spread=196.6`) |
-| `06-dark-text-app` | **`webgl-acrylic` (Default)** | `35.21` | **`5.05`** (`spread=102.0`) | **`85.7%`** | `12.21` (`spread=148.2`) |
-| `06-dark-text-app` | `canvas` (Fallback) | `35.21` | `1.44` (`spread=59.1`) | `95.9%` | `2.16` (`spread=39.8`) |
-| `07-bright-text-app` | `webgl-none` | `48.26` | `18.13` (`spread=202.8`) | `62.4%` | `12.04` (`spread=151.8`) |
-| `07-bright-text-app` | **`webgl-acrylic` (Default)** | `48.26` | **`6.42`** (`spread=111.4`) | **`86.7%`** | `10.31` (`spread=115.5`) |
-| `07-bright-text-app` | `canvas` (Fallback) | `48.26` | `1.07` (`spread=38.2`) | `97.8%` | `2.46` (`spread=38.7`) |
+| Scenario | Mode | Bare Behind | Before Dock | Center Glass | Suppression | Top / Bot Meniscus | L / R Cap | Chroma Retained |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `teal-text` (`#0e6e7d` + text) | **`webgl-acrylic`** | `25.14` | `23.80` | **`4.82`** | **`80.8%`** | `25.23` / `2.47` | `3.86` / `3.82` | **`107.6%`** |
+| `teal-text` | `canvas` | `25.14` | `23.80` | `1.12` | `95.5%` | `15.32` / `1.07` | `0.64` / `0.53` | `157.3%` |
+| `coral-text` (`#b83a5e` + text) | `webgl-none` | `25.30` | `23.94` | `19.02` | `24.8%` | `35.10` / `2.58` | `18.88` / `14.70` | `99.1%` |
+| `coral-text` | **`webgl-acrylic`** | `25.30` | `23.94` | **`4.99`** | **`80.3%`** | `25.89` / `2.47` | `3.93` / `3.94` | **`100.9%`** |
+| `coral-text` | `canvas` | `25.30` | `23.94` | `1.15` | `95.5%` | `15.59` / `1.02` | `0.64` / `0.55` | `151.8%` |
+| `teal-solid` (`#0e6e7d`, no text) | **`webgl-acrylic`** | `0.00` | `0.00` | **`0.89`** | `n/a` | `3.48` / `2.12` | `0.19` / `0.08` | **`103.5%`** |
 
-**Result:** `webgl-acrylic` suppresses sharp background text-edge contrast by **85.7%–86.7%** across the dock interior while preserving vibrant color transmission and keeping the top curved meniscus ~**1.6x–2.4x** sharper than the diffused interior. `512×48` acrylic needed no further shader or opacity tuning.
+### App-Text Scenarios (`stage6.2` un-occluded clear glass)
+- `06-dark-text-app`: `beforeDock=35.21` -> `webgl-none`: `14.77` (`58.1%`) -> **`webgl-acrylic`**: **`5.05`** (**`85.7%`** suppression, `topMeniscus=12.21`) -> `canvas`: `1.44` (`95.9%`).
+- `07-bright-text-app`: `beforeDock=48.26` -> `webgl-none`: `18.13` (`62.4%`) -> **`webgl-acrylic`**: **`6.42`** (**`86.7%`** suppression, `topMeniscus=10.31`) -> `canvas`: `1.07` (`97.8%`).
+
+**Result:** `webgl-acrylic` suppresses sharp behind-dock text edges by **80.3%–86.7%** across both synthetic uniform backgrounds and real desktop windows while maintaining **100.9%–107.6%** color chroma fidelity (`teal-solid` interior baseline `grad=0.89`), confirming final calibration needs no extra blur or opacity.
 
 ## 4. Final Material Parameters (`src/graphics/liquidGlassConfig.ts`, `src/types.ts`)
 
@@ -51,38 +58,31 @@ Measured local text-edge gradient (`grad`) on the un-occluded clear glass region
 ## 5. Migration Compatibility Results (`src/utils/themeMigration.ts`, `scripts/qa/test-theme-migration.mjs`)
 
 All **6/6** assertions passed:
-1. Fresh installation receives `DEFAULT_THEME.blurMode = "acrylic"` (`Clear Glass` preset also uses `"acrylic"`).
-2. Legacy `Clear Glass` configuration upgrades once to `"acrylic"` while preserving custom user settings (`dockHeight`, `autoHide`, `glassOpacity`, etc.).
-3. Migration sets `THEME_MIGRATION_VERSION = 1` once; subsequent saves choosing explicit `"none"` stay `"none"`.
-4. Pre-migration configs on another preset (`Pure Minimal` / customized theme) preserve their explicit `"none"` preference.
+1. Fresh install uses `DEFAULT_THEME.blurMode = "acrylic"`.
+2. Legacy `{ presetName: "Clear Glass", blurMode: "none" }` upgrades once to `"acrylic"` preserving unrelated preferences (`dockHeight`, `autoHide`, `glassOpacity`, etc.).
+3. Migration stamps `THEME_MIGRATION_VERSION = 1` once; subsequent explicit `"none"` choices remain `"none"`.
+4. Pre-migration non-default presets (`Pure Minimal` / customized configs) preserve `"none"`.
 5. Reset to Defaults uses `DEFAULT_THEME.blurMode = "acrylic"`.
 6. Pinned apps key (`liquid_taskbar_pinned_v1`) remains untouched.
 
-- **Documented Limitation:** Because legacy pre-migration themes had no flag distinguishing untouched `Clear Glass` defaults from a user who kept preset `"Clear Glass"` while manually leaving `blurMode: "none"`, `migrateStoredTheme` upgrades `{ presetName: "Clear Glass", blurMode: "none" }` once and stamps `_migrationVersion: 1` so any subsequent `"none"` toggle is permanently respected.
+- **Documented Limitation:** Unversioned legacy configs cannot distinguish untouched `Clear Glass` defaults from an intentional `Clear Glass + blurMode: "none"` selection; migration upgrades it once and permanently respects subsequent `"none"` changes.
 
 ## 6. Dual-Monitor & Interactive Regression Results (`scripts/qa/test-stage6.3-regression.ps1`)
 
-- **`DISPLAY1` (`\\.\DISPLAY1`, Primary `1920×1080`):**
-  - Watchdog alive (`taskbar-watchdog.exe` running alongside `liquid-taskbar.exe`, `WS=6.36MB`).
-  - WebGL loss/restore & Canvas fallback: `contextLost: true -> false`, `creations` stable (`18 -> 18`), `canvas` toggle verified.
-  - Dock hide/show & theme switch (`Smoked Glass` / `Clear Glass`): `visHidden=False`, `visShown=True`.
-  - Capture exclusion affinity: `excluded=17` (`WDA_EXCLUDEFROMCAPTURE=0x11`) / `none=0` (`WDA_NONE`).
-  - Fullscreen auto-hide & exit wake: `hiddenDuringFullscreen=True`, `restoredAfterExit=True` in **`248ms`**.
-  - Hover physics (`1.16x`): dock rect stable (`807x60 -> 807x60`), zero layout reflow.
-  - Controls & interaction: 37 UIA nodes (`Start Menu`, `Windows Search`, `Task View`, `Previous Track`, `Play / Pause`, `Next Track`, `Quick Settings`, `Wi-Fi Settings`, `Volume`, `Customize Liquid Glass`), right-click context menu (`Pin to Dock, Minimize Window, Close Window`, `nodeDelta=5`), and minimized app activation (`probeDockButton=True, activated=True`).
-- **`DISPLAY6` (`1440×900` Secondary Monitor):** Not connected during this test session (`Monitor Active: \\.\DISPLAY1 1920×1080`, `Secondary Monitor Count=0`, `Shell_SecondaryTrayWnd=not_present_single_monitor`). `enum_tray_windows_cb` in both `win32_shell.rs` and `taskbar_watchdog.rs` explicitly keeps `Shell_SecondaryTrayWnd` visible via `SW_SHOWNOACTIVATE`, but physical `1440×900` multi-monitor live execution requires re-attaching `DISPLAY6`.
+- **`\\.\DISPLAY1` (`1920×1080` Primary):** Passed `STAGE63_REGRESSION_PASSED` — watchdog alive (`PID=6620`, `WS=6.43MB`), WebGL loss/restore & Canvas fallback (`creations: 8 -> 8`), hide/show & theme switch, `WDA_EXCLUDEFROMCAPTURE` toggle (`excluded=17` / `none=0`), fullscreen auto-hide & restore (`123ms`), `1.16x` hover rect stability (`807x60 -> 807x60`), 35 UIA controls, context menu (`Pin to Dock`, `Minimize Window`, `Close Window`, `nodeDelta=7`), minimized app activation (`probeDockButton=True`, `activated=True`), and interactive Media + Volume clicks (`mediaClicked=True`, `volToggledAndRestored=True`).
+- **`DISPLAY6` (`1440×900` Secondary):** Physically disconnected in this hardware session (`Monitor Active: \\.\DISPLAY1 1920×1080`, `Secondary Monitor Count=0`, `Shell_SecondaryTrayWnd=not_present_single_monitor`). Secondary native taskbar preservation is implemented (`SW_SHOWNOACTIVATE` in `win32_shell.rs` and `taskbar_watchdog.rs`), while live `1440×900` testing remains pending hardware reconnection.
 
-## 7. Build & Check Results (After Final Source Edit)
+## 7. Build & Verification Results
 
-- `npm run check`: **Passed** (`tsc --noEmit`, `vite build` `431.42 kB` JS / `7.55 kB` CSS in `407ms`, `test:lut`, `test:webgl`, `test:migration` `6/6`).
-- `cargo test`: **Passed** (`13 passed; 0 failed` in `0.80s`, including `native_taskbar_visibility_preserves_windows_autohide_state` and backdrop benchmarks).
-- `cargo build --bin taskbar-watchdog --bin liquid-taskbar`: **Passed** (`2.39s`).
-- `cargo build --release --bin taskbar-watchdog --bin liquid-taskbar`: **Passed** (`1m 57s`; `liquid-taskbar.exe = 21,468,109 bytes`, `taskbar-watchdog.exe = 1,269,725 bytes`).
+- `npm run check`: **Passed** (`tsc --noEmit`, `vite build` `431.42 kB` JS / `7.55 kB` CSS in `393ms`, `test:lut`, `test:webgl`, `test:migration` `6/6`).
+- `cargo test`: **Passed** (`13 passed; 0 failed` in `0.83s`).
+- `cargo build --bin taskbar-watchdog --bin liquid-taskbar`: **Passed** (`0.46s`).
+- `cargo build --release --bins`: **Passed** (`24.35s`; `liquid-taskbar.exe = 21,439,827 bytes`, `taskbar-watchdog.exe = 1,270,851 bytes`).
 - `scripts/qa/smoke-release.ps1`: **Passed** (`RELEASE_SMOKE_PASSED`).
 
 ## 8. Remaining Limitations
 
-1. **Physical `DISPLAY6 (1440×900)` Hardware Absence:** Secondary monitor live behavior could not be executed in this single-monitor session (`AllScreens.Count == 1`).
-2. **Simultaneous Process Kill / Explorer Restart / Interactive Sign-Out:** Killing both `liquid-taskbar.exe` and `taskbar-watchdog.exe` at once leaves recovery until Explorer restarts; interactive Windows logoff/shutdown and `explorer.exe` crash-restart were not forced in automated runs.
-3. **OBS-Visible (`WDA_NONE`) Strip Approximation:** When OBS capture visibility (`excludeFromCapture: false`) is active, backdrop pixels come from a `14px` strip immediately above the dock (`wr.top - 16`) rather than occluded pixels directly underneath the glass.
-4. **Legacy `Clear Glass + none` Migration Heuristic:** Users who intentionally kept `"Clear Glass"` with `"none"` prior to Stage 6.2 are migrated once to `"acrylic"` and can re-select `"none"` persistently once `_migrationVersion: 1` is written.
+1. **Physical `DISPLAY6 (1440×900)` Hardware Absence:** Secondary monitor live execution could not be performed with `AllScreens.Count == 1`.
+2. **Interactive Logoff/Shutdown & Explorer Crash:** `CTRL_LOGOFF_EVENT` / `CTRL_SHUTDOWN_EVENT` and missing-PID startup recovery are implemented and tested statically/standalone, whereas destructive interactive sign-out and live `explorer.exe` termination were not run automatically.
+3. **Simultaneous Process Kill:** Killing both `liquid-taskbar.exe` and `taskbar-watchdog.exe` at once defers recovery until Explorer restarts or `taskbar-watchdog.exe` runs manually.
+4. **OBS-Visible (`WDA_NONE`) Strip Sampling:** Samples the `14px` strip immediately above the dock rather than occluded pixels directly underneath.

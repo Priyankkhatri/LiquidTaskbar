@@ -86,9 +86,12 @@ try {
   }
   if (-not $wd) { throw "Watchdog did not spawn for liquid-taskbar" }
   $wdPid1 = $wd.Id
+  $wdCmd1 = (Get-CimInstance Win32_Process -Filter "ProcessId=$wdPid1" -ErrorAction SilentlyContinue).CommandLine
+  $hasParentHandle = ($wdCmd1 -match "--parent-handle\s+\d+")
   $waDuring = Get-WorkArea
   $visDuring = Get-TrayVisible
-  Write-Output ("Case 1 Running: mainPid=$($p.Id) watchdogPid=$wdPid1 trayVisible=$visDuring workAreaDuring=$waDuring")
+  Write-Output ("Case 1 Running: mainPid=$($p.Id) watchdogPid=$wdPid1 hasParentHandle=$hasParentHandle trayVisible=$visDuring workAreaDuring=$waDuring")
+  if (-not $hasParentHandle) { throw "Watchdog was not passed --parent-handle!" }
 
   # Direct Win32 TerminateProcess (exit code 9) — bypasses Rust unwind, Drop, RunEvent::Exit, SetConsoleCtrlHandler
   $killed = [WatchdogQaWin]::TerminateProcess($p.Handle, 9)
@@ -156,6 +159,57 @@ try {
   $wdDead = Start-Process $watchdogExe -ArgumentList @("--pid","999999","--work-area",$origWorkArea) -PassThru -WindowStyle Hidden
   $wdDead.WaitForExit(3000) | Out-Null
   Write-Output ("Case 4 Watchdog missing-PID safe exit: exitCode=$($wdDead.ExitCode) trayVisible=$(Get-TrayVisible) workArea=$(Get-WorkArea)")
+
+  # Test 5: Helper startup failure (missing watchdog binary) -> app still survives safely & restores in-process on WM_CLOSE
+  $env:LIQUID_TASKBAR_WATCHDOG_PATH = "Z:\nonexistent\missing-taskbar-watchdog.exe"
+  $p5 = Start-Process $mainExe -PassThru
+  $dock5 = [IntPtr]::Zero
+  $sw.Restart()
+  while ($sw.ElapsedMilliseconds -lt 7000) {
+    $dock5 = [WatchdogQaWin]::FindDock([uint32]$p5.Id)
+    if ($dock5 -ne [IntPtr]::Zero -and (-not (Get-TrayVisible))) { break }
+    Start-Sleep -Milliseconds 150
+  }
+  $wdCount5 = @(Get-Process -Name "taskbar-watchdog" -ErrorAction SilentlyContinue).Count
+  if ($dock5 -eq [IntPtr]::Zero -or $wdCount5 -ne 0) { throw "Case 5 helper startup failure mismatch! dock=$dock5 wdCount=$wdCount5" }
+  [void][WatchdogQaWin]::PostMessage($dock5, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+  $exit5 = $p5.WaitForExit(4000)
+  Start-Sleep -Milliseconds 350
+  Remove-Item Env:LIQUID_TASKBAR_WATCHDOG_PATH -ErrorAction SilentlyContinue
+  $visAfter5 = Get-TrayVisible; $waAfter5 = Get-WorkArea; $stateAfter5 = Get-TrayState
+  Write-Output ("Case 5 Helper Startup Failure Safe Fallback: cleanExit=$exit5 watchdogCount=$wdCount5 trayVisible=$visAfter5 workArea=$waAfter5 abmState=$stateAfter5")
+  if (-not $exit5 -or -not $visAfter5 -or $waAfter5 -ne $origWorkArea -or $stateAfter5 -ne $origState) { throw "Case 5 fallback failed!" }
+
+  # Test 6: Rust panic/unwind recovery (--debug-panic)
+  $p6 = Start-Process $mainExe -ArgumentList @("--debug-panic") -PassThru
+  $hidDuringPanicTest = $false
+  $sw.Restart()
+  while ($sw.ElapsedMilliseconds -lt 2500) {
+    if (-not (Get-TrayVisible)) { $hidDuringPanicTest = $true; break }
+    Start-Sleep -Milliseconds 60
+  }
+  $panicExited = $p6.WaitForExit(5000)
+  Start-Sleep -Milliseconds 600
+  $visAfter6 = Get-TrayVisible; $waAfter6 = Get-WorkArea; $orphans6 = @(Get-Process -Name "taskbar-watchdog" -ErrorAction SilentlyContinue).Count
+  Write-Output ("Case 6 Panic/Unwind Recovery: hidDuringRun=$hidDuringPanicTest exited=$panicExited trayVisible=$visAfter6 workArea=$waAfter6 orphans=$orphans6")
+  if (-not $hidDuringPanicTest -or -not $panicExited -or -not $visAfter6 -or $waAfter6 -ne $origWorkArea -or $orphans6 -ne 0) { throw "Case 6 panic recovery failed!" }
+
+  # Test 7: External taskkill /F (Task Manager End Task equivalent)
+  $p7 = Start-Process $mainExe -PassThru
+  $wd7 = $null
+  $sw.Restart()
+  while ($sw.ElapsedMilliseconds -lt 7000) {
+    $wd7 = Get-Process -Name "taskbar-watchdog" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($wd7 -and (-not (Get-TrayVisible))) { break }
+    Start-Sleep -Milliseconds 100
+  }
+  if (-not $wd7) { throw "Case 7 watchdog did not spawn" }
+  $null = & taskkill.exe /F /PID $p7.Id 2>&1
+  $null = $p7.WaitForExit(4000)
+  Start-Sleep -Milliseconds 700
+  $visAfter7 = Get-TrayVisible; $waAfter7 = Get-WorkArea; $stateAfter7 = Get-TrayState; $orphans7 = @(Get-Process -Name "taskbar-watchdog" -ErrorAction SilentlyContinue).Count
+  Write-Output ("Case 7 Taskkill /F Recovery: trayVisible=$visAfter7 workArea=$waAfter7 abmState=$stateAfter7 orphans=$orphans7")
+  if (-not $visAfter7 -or $waAfter7 -ne $origWorkArea -or $stateAfter7 -ne $origState -or $orphans7 -ne 0) { throw "Case 7 taskkill recovery failed!" }
 
   Write-Output "ALL_WATCHDOG_RECOVERY_TESTS_PASSED"
 } finally {

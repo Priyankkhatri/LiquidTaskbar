@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { AnimatePresence, motion, useMotionValue } from "framer-motion";
 import { Bell, Layers, LayoutGrid, SlidersHorizontal } from "lucide-react";
 import { CustomizerPanel } from "./components/CustomizerPanel";
@@ -7,11 +8,12 @@ import { DockContextMenu } from "./components/DockContextMenu";
 import { DockItem } from "./components/DockItem";
 import { LiquidBackdropCanvas } from "./components/LiquidBackdropCanvas";
 import { LiquidGlassFilter } from "./components/LiquidGlassFilter";
+import { LiquidGlassSurface, WebglSurfaceStats } from "./components/LiquidGlassSurface";
 import { MediaControls } from "./components/MediaControls";
 import { MemoryMetrics, SystemStatus, SystemTrayCluster } from "./components/SystemTrayCluster";
 import { usePersistentState } from "./hooks/usePersistentState";
 import { useSystemClock } from "./hooks/useSystemClock";
-import { DEFAULT_THEME, DockAppItem, PinnedApp, ThemeConfig } from "./types";
+import { DEFAULT_THEME, DockAppItem, GlassRendererMode, PinnedApp, ThemeConfig } from "./types";
 import { hexToRgb } from "./utils/color";
 
 const STORAGE_KEY = "liquid_taskbar_theme_v7";
@@ -51,6 +53,26 @@ export default function App() {
   const [mem, setMem] = useState<MemoryMetrics | null>(null);
   const [captureUs, setCaptureUs] = useState<number | null>(null);
   const [spotX, setSpotX] = useState(50);
+  const [rendererMode, setRendererMode] = useState<GlassRendererMode>("webgl");
+  const [webglFallback, setWebglFallback] = useState(false);
+  const lastMetricWriteRef = useRef(0);
+
+  const effectiveRenderer: GlassRendererMode = webglFallback ? "canvas" : rendererMode;
+
+  const handleWebglFallback = useCallback((reason: string) => {
+    console.warn("LiquidGlassSurface fallback to Canvas:", reason);
+    setWebglFallback(true);
+  }, []);
+
+  const handleRenderStats = useCallback((stats: WebglSurfaceStats) => {
+    if (!import.meta.env.DEV) return;
+    const now = performance.now();
+    if (now - lastMetricWriteRef.current < 450) return;
+    lastMetricWriteRef.current = now;
+    invoke("debug_write_qa_metrics", {
+      json: JSON.stringify({ ...stats, mode: "webgl", ts: Date.now() }),
+    }).catch(() => {});
+  }, []);
 
   const mouseX = useMotionValue(Infinity);
   const { timeText, dateText } = useSystemClock(theme.use24HourClock);
@@ -61,6 +83,31 @@ export default function App() {
 
   useEffect(() => {
     invoke<boolean>("get_run_at_startup").then(setRunAtStartup).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    const unlistenPromise = listen<string>("qa-control", (ev) => {
+      try {
+        const msg = JSON.parse(ev.payload) as {
+          mode?: GlassRendererMode;
+          width?: number;
+          height?: number;
+        };
+        if (msg.width && msg.height) {
+          invoke("set_backdrop_resolution", { width: msg.width, height: msg.height }).catch(() => {});
+        }
+        if (msg.mode === "canvas" || msg.mode === "webgl") {
+          setWebglFallback(false);
+          setRendererMode(msg.mode);
+        }
+      } catch {
+        // Ignore malformed debug control payload
+      }
+    });
+    return () => {
+      unlistenPromise.then((u) => u()).catch(() => {});
+    };
   }, []);
 
   useEffect(() => {
@@ -268,7 +315,7 @@ export default function App() {
       className={`dock-root ${customizerOpen || ctxMenu ? "with-drawer" : ""}`}
       onClick={() => setCtxMenu(null)}
     >
-      <LiquidGlassFilter strength={theme.refractionStrength} />
+      <LiquidGlassFilter strength={effectiveRenderer === "canvas" ? theme.refractionStrength : 0} />
 
       <AnimatePresence>
         {customizerOpen && (
@@ -276,6 +323,11 @@ export default function App() {
             theme={theme}
             runAtStartup={runAtStartup}
             captureUs={customizerOpen ? captureUs : null}
+            rendererMode={effectiveRenderer}
+            onRendererModeChange={(m) => {
+              setWebglFallback(false);
+              setRendererMode(m);
+            }}
             onToggleStartup={(enable) => {
               invoke<boolean>("set_run_at_startup", { enable })
                 .then(setRunAtStartup)
@@ -305,10 +357,13 @@ export default function App() {
           width: customizerOpen ? undefined : "100%",
           height: theme.dockHeight,
           borderRadius: theme.dockMode === "appbar" ? 0 : theme.cornerRadius,
-          backgroundColor: `rgba(${tintRgb}, ${theme.glassOpacity})`,
+          backgroundColor:
+            effectiveRenderer === "webgl"
+              ? "transparent"
+              : `rgba(${tintRgb}, ${theme.glassOpacity})`,
           borderColor: isLightBackdrop
-            ? `rgba(15, 23, 42, 0.14)`
-            : `rgba(255, 255, 255, ${theme.borderOpacity})`,
+            ? `rgba(15, 23, 42, ${effectiveRenderer === "webgl" ? 0.1 : 0.14})`
+            : `rgba(255, 255, 255, ${effectiveRenderer === "webgl" ? 0.12 : theme.borderOpacity})`,
           ["--spot-x" as string]: `${spotX}%`,
         }}
         initial={{ opacity: 0, y: 18, scale: 0.96 }}
@@ -335,16 +390,28 @@ export default function App() {
           damping: theme.springDamping,
         }}
       >
-        <LiquidBackdropCanvas
-          active={shouldShowDock}
-          refractionStrength={theme.refractionStrength}
-          glassOpacity={theme.glassOpacity}
-          borderRadius={theme.dockMode === "appbar" ? 0 : theme.cornerRadius}
-          onLumaFlip={handleLumaFlip}
-          onSampleTiming={customizerOpen ? setCaptureUs : undefined}
-        />
+        {effectiveRenderer === "webgl" ? (
+          <LiquidGlassSurface
+            active={shouldShowDock}
+            theme={theme}
+            pointerNormX={(spotX - 50) / 50}
+            onLumaFlip={handleLumaFlip}
+            onSampleTiming={customizerOpen || import.meta.env.DEV ? setCaptureUs : undefined}
+            onRenderStats={import.meta.env.DEV ? handleRenderStats : undefined}
+            onFallback={handleWebglFallback}
+          />
+        ) : (
+          <LiquidBackdropCanvas
+            active={shouldShowDock}
+            refractionStrength={theme.refractionStrength}
+            glassOpacity={theme.glassOpacity}
+            borderRadius={theme.dockMode === "appbar" ? 0 : theme.cornerRadius}
+            onLumaFlip={handleLumaFlip}
+            onSampleTiming={customizerOpen ? setCaptureUs : undefined}
+          />
+        )}
 
-        {theme.refractionStrength > 0 && (
+        {effectiveRenderer === "canvas" && theme.refractionStrength > 0 && (
           <div
             className="liquid-refract-layer"
             style={{
@@ -354,15 +421,19 @@ export default function App() {
           />
         )}
 
-        <div
-          className="liquid-gloss-arc"
-          style={{ borderRadius: theme.dockMode === "appbar" ? 0 : theme.cornerRadius }}
-        />
+        {effectiveRenderer === "canvas" && (
+          <>
+            <div
+              className="liquid-gloss-arc"
+              style={{ borderRadius: theme.dockMode === "appbar" ? 0 : theme.cornerRadius }}
+            />
 
-        <div
-          className="liquid-specular-sheen"
-          style={{ borderRadius: theme.dockMode === "appbar" ? 0 : theme.cornerRadius }}
-        />
+            <div
+              className="liquid-specular-sheen"
+              style={{ borderRadius: theme.dockMode === "appbar" ? 0 : theme.cornerRadius }}
+            />
+          </>
+        )}
 
         <motion.button
           type="button"

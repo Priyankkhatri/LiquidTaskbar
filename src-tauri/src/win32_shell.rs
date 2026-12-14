@@ -1,0 +1,473 @@
+use serde::Serialize;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
+    MonitorFromWindow, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    SRCCOPY,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Shell::{
+    SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
+    ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowW, GetClassNameW, GetCursorPos, GetWindowLongW, GetWindowRect,
+    IsWindowVisible, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST, SPIF_SENDCHANGE, SPI_GETWORKAREA,
+    SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+};
+
+pub fn set_dock_visible(hwnd: HWND, visible: bool) {
+    unsafe {
+        let currently_visible = IsWindowVisible(hwnd).as_bool();
+        if visible && !currently_visible {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        } else if !visible && currently_visible {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+pub fn is_cursor_at_bottom_edge(hwnd: HWND) -> bool {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            let mon = get_primary_monitor_rect(hwnd);
+            return pt.y >= mon.bottom - 4 && pt.x >= mon.left && pt.x <= mon.right;
+        }
+    }
+    false
+}
+
+static APPBAR_REGISTERED: AtomicBool = AtomicBool::new(false);
+static NATIVE_TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
+static EXCLUDE_FROM_CAPTURE: AtomicBool = AtomicBool::new(false);
+static SAVED_WORK_AREA: OnceLock<Mutex<Option<RECT>>> = OnceLock::new();
+
+fn saved_work_area() -> &'static Mutex<Option<RECT>> {
+    SAVED_WORK_AREA.get_or_init(|| Mutex::new(None))
+}
+
+fn expand_work_area_to_fullscreen() {
+    unsafe {
+        if let Ok(mut guard) = saved_work_area().lock() {
+            if guard.is_none() {
+                let mut orig = RECT::default();
+                if SystemParametersInfoW(
+                    SPI_GETWORKAREA,
+                    0,
+                    Some(&mut orig as *mut RECT as *mut c_void),
+                    Default::default(),
+                )
+                .is_ok()
+                {
+                    *guard = Some(orig);
+                }
+            }
+        }
+        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+            let mon = get_primary_monitor_rect(primary);
+            let mut full = mon;
+            let _ = SystemParametersInfoW(
+                SPI_SETWORKAREA,
+                0,
+                Some(&mut full as *mut RECT as *mut c_void),
+                SPIF_SENDCHANGE,
+            );
+        }
+    }
+}
+
+fn restore_work_area() {
+    unsafe {
+        if let Ok(mut guard) = saved_work_area().lock() {
+            if let Some(mut orig) = guard.take() {
+                let _ = SystemParametersInfoW(
+                    SPI_SETWORKAREA,
+                    0,
+                    Some(&mut orig as *mut RECT as *mut c_void),
+                    SPIF_SENDCHANGE,
+                );
+            }
+        }
+    }
+}
+
+fn set_shell_tray_autohide(autohide: bool) {
+    unsafe {
+        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+            if !primary.0.is_null() {
+                let mut abd = APPBARDATA {
+                    cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                    hWnd: primary,
+                    lParam: LPARAM(if autohide { ABS_AUTOHIDE as isize } else { 0 }),
+                    ..Default::default()
+                };
+                SHAppBarMessage(ABM_SETSTATE, &mut abd);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn enum_tray_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let show = lparam.0 != 0;
+    let mut class_buf = [0u16; 128];
+    let len = GetClassNameW(hwnd, &mut class_buf);
+    if len > 0 {
+        let name = String::from_utf16_lossy(&class_buf[..len as usize]);
+        // Only hide/show the primary taskbar; keep Shell_SecondaryTrayWnd visible on DISPLAY6
+        if name == "Shell_TrayWnd" {
+            let _ = ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        } else if name == "Shell_SecondaryTrayWnd" {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+    BOOL(1)
+}
+
+pub fn set_native_taskbar_visible(visible: bool) {
+    unsafe {
+        if !visible {
+            set_shell_tray_autohide(true);
+            expand_work_area_to_fullscreen();
+        }
+        let _ = EnumWindows(Some(enum_tray_windows_cb), LPARAM(if visible { 1 } else { 0 }));
+        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+            if !primary.0.is_null() {
+                let _ = ShowWindow(primary, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        }
+        if visible {
+            set_shell_tray_autohide(false);
+            restore_work_area();
+        }
+    }
+    NATIVE_TASKBAR_HIDDEN.store(!visible, Ordering::SeqCst);
+}
+
+pub fn is_native_taskbar_hidden() -> bool {
+    unsafe {
+        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+            if !primary.0.is_null() {
+                return !IsWindowVisible(primary).as_bool();
+            }
+        }
+    }
+    NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst)
+}
+
+pub fn start_tray_guard() {
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        if NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst) {
+            unsafe {
+                if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+                    if !primary.0.is_null() && IsWindowVisible(primary).as_bool() {
+                        let _ = ShowWindow(primary, SW_HIDE);
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub fn apply_toolwindow_style(hwnd: HWND) {
+    unsafe {
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        SetWindowLongW(
+            hwnd,
+            GWL_EXSTYLE,
+            ex_style | (WS_EX_TOOLWINDOW.0 as i32) | (WS_EX_NOACTIVATE.0 as i32),
+        );
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+    }
+}
+
+pub fn set_exclude_from_capture(hwnd: HWND, exclude: bool) {
+    EXCLUDE_FROM_CAPTURE.store(exclude, Ordering::SeqCst);
+    unsafe {
+        let _ = SetWindowDisplayAffinity(
+            hwnd,
+            if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE },
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+pub fn start_debug_capture_bridge(hwnd_val: isize) {
+    std::thread::spawn(move || {
+        let hwnd = HWND(hwnd_val as *mut c_void);
+        let req = std::path::Path::new(r"D:\LiquidTaskbar\artifacts\hover-tests\.capture_req");
+        let ready = std::path::Path::new(r"D:\LiquidTaskbar\artifacts\hover-tests\.capture_ready");
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            if req.exists() {
+                unsafe {
+                    let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+                }
+                let _ = std::fs::write(ready, "1");
+                let start = std::time::Instant::now();
+                while req.exists() && start.elapsed() < std::time::Duration::from_millis(3500) {
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                }
+                unsafe {
+                    let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                }
+                let _ = std::fs::remove_file(ready);
+            }
+        }
+    });
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackdropSample {
+    pub width: u32,
+    pub height: u32,
+    pub avg_luma: f32,
+    pub rgba_base64: String,
+}
+
+pub fn capture_dock_backdrop(hwnd: HWND) -> Option<BackdropSample> {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return None;
+        }
+        let src_w = wr.right - wr.left;
+        let src_h = wr.bottom - wr.top;
+        if src_w <= 0 || src_h <= 0 {
+            return None;
+        }
+
+        let dst_w: i32 = 96;
+        let dst_h: i32 = 12;
+
+        let screen_dc = GetDC(None);
+        if screen_dc.0.is_null() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.0.is_null() {
+            ReleaseDC(None, screen_dc);
+            return None;
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: dst_w,
+                biHeight: -dst_h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        let hbm = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) {
+            Ok(b) if !b.0.is_null() && !bits_ptr.is_null() => b,
+            _ => {
+                let _ = DeleteDC(mem_dc);
+                ReleaseDC(None, screen_dc);
+                return None;
+            }
+        };
+
+        // When visible to OBS/screen-recording (WDA_NONE), sample the 14px strip
+        // immediately above the dock to avoid self-capture feedback without hiding from OBS.
+        let sample_y = if EXCLUDE_FROM_CAPTURE.load(Ordering::SeqCst) {
+            wr.top
+        } else {
+            (wr.top - 16).max(0)
+        };
+        let sample_h = if EXCLUDE_FROM_CAPTURE.load(Ordering::SeqCst) {
+            src_h
+        } else {
+            14
+        };
+
+        let old_bm = SelectObject(mem_dc, hbm);
+        SetStretchBltMode(mem_dc, HALFTONE);
+        let ok = StretchBlt(
+            mem_dc, 0, 0, dst_w, dst_h, screen_dc, wr.left, sample_y, src_w, sample_h, SRCCOPY,
+        )
+        .as_bool();
+
+        let len = (dst_w * dst_h * 4) as usize;
+        let mut rgba = vec![0u8; len];
+        if ok {
+            std::ptr::copy_nonoverlapping(bits_ptr as *const u8, rgba.as_mut_ptr(), len);
+        }
+
+        SelectObject(mem_dc, old_bm);
+        let _ = DeleteObject(hbm);
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(None, screen_dc);
+
+        if !ok {
+            return None;
+        }
+
+        let mut luma_sum: f64 = 0.0;
+        let px_count = (dst_w * dst_h) as f64;
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2); // BGRA -> RGBA
+            px[3] = 255;
+            luma_sum += (0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64) / 255.0;
+        }
+
+        const B64: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::with_capacity((rgba.len() + 2) / 3 * 4);
+        for chunk in rgba.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            b64.push(B64[((n >> 18) & 63) as usize] as char);
+            b64.push(B64[((n >> 12) & 63) as usize] as char);
+            b64.push(if chunk.len() > 1 { B64[((n >> 6) & 63) as usize] as char } else { '=' });
+            b64.push(if chunk.len() > 2 { B64[(n & 63) as usize] as char } else { '=' });
+        }
+
+        Some(BackdropSample {
+            width: dst_w as u32,
+            height: dst_h as u32,
+            avg_luma: (luma_sum / px_count) as f32,
+            rgba_base64: b64,
+        })
+    }
+}
+
+pub fn unregister_appbar(hwnd: HWND) {
+    if APPBAR_REGISTERED.swap(false, Ordering::SeqCst) {
+        unsafe {
+            let mut abd = APPBARDATA {
+                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                hWnd: hwnd,
+                ..Default::default()
+            };
+            SHAppBarMessage(ABM_REMOVE, &mut abd);
+        }
+    }
+}
+
+fn get_dpi_scale(hwnd: HWND) -> f64 {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi > 0 {
+            dpi as f64 / 96.0
+        } else {
+            1.0
+        }
+    }
+}
+
+pub fn get_primary_monitor_rect(hwnd: HWND) -> RECT {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return info.rcMonitor;
+        }
+    }
+    RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    }
+}
+
+pub fn position_dock(
+    hwnd: HWND,
+    mode: &str,
+    edge: &str,
+    logical_width: i32,
+    logical_height: i32,
+    logical_dock_height: i32,
+    logical_margin_bottom: i32,
+) {
+    let scale = get_dpi_scale(hwnd);
+    let phys_w = (logical_width as f64 * scale).round() as i32;
+    let phys_h = (logical_height as f64 * scale).round() as i32;
+    let phys_dock_h = (logical_dock_height as f64 * scale).round() as i32;
+    let phys_margin = (logical_margin_bottom as f64 * scale).round() as i32;
+
+    let mon = get_primary_monitor_rect(hwnd);
+    let mon_w = mon.right - mon.left;
+    let is_top = edge.eq_ignore_ascii_case("top");
+
+    if mode.eq_ignore_ascii_case("appbar") {
+        unsafe {
+            if !APPBAR_REGISTERED.swap(true, Ordering::SeqCst) {
+                let mut abd = APPBARDATA {
+                    cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                    hWnd: hwnd,
+                    uCallbackMessage: 0x8000 + 42,
+                    ..Default::default()
+                };
+                SHAppBarMessage(ABM_NEW, &mut abd);
+            }
+            let mut abd = APPBARDATA {
+                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+                hWnd: hwnd,
+                uEdge: if is_top { ABE_TOP } else { ABE_BOTTOM },
+                rc: RECT {
+                    left: mon.left,
+                    right: mon.right,
+                    top: if is_top { mon.top } else { mon.bottom - phys_dock_h },
+                    bottom: if is_top { mon.top + phys_dock_h } else { mon.bottom },
+                },
+                ..Default::default()
+            };
+            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            SHAppBarMessage(ABM_SETPOS, &mut abd);
+            let rw = abd.rc.right - abd.rc.left;
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                abd.rc.left,
+                if is_top { abd.rc.top } else { abd.rc.bottom - phys_h },
+                rw,
+                phys_h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    } else {
+        unregister_appbar(hwnd);
+        let clamped_w = phys_w.clamp(280, mon_w);
+        let x = mon.left + (mon_w - clamped_w) / 2;
+        let y = if is_top {
+            mon.top + phys_margin
+        } else {
+            mon.bottom - phys_h - phys_margin
+        };
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                clamped_w,
+                phys_h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+}

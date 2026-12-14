@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { buildDockShaderConfig } from "../graphics/liquidGlassConfig";
 import { LiquidGlassRenderer, RenderFrameTimings } from "../graphics/LiquidGlassRenderer";
-import { ThemeConfig } from "../types";
+import { BlurMode, ThemeConfig } from "../types";
 
 export interface BackdropSample {
   width: number;
@@ -26,10 +26,28 @@ interface Props {
     "refractionStrength" | "glassOpacity" | "cornerRadius" | "dockHeight" | "dockMode" | "blurMode"
   >;
   pointerNormX: number;
+  veilAlphaOverride?: number | null;
+  blurModeOverride?: BlurMode | null;
+  contextLostHidden?: boolean;
+  forceInitFailure?: boolean;
   onLumaFlip: (isLightBackdrop: boolean) => void;
   onSampleTiming?: (captureUs: number) => void;
   onRenderStats?: (stats: WebglSurfaceStats) => void;
+  onContextLost?: () => void;
+  onContextRestored?: () => void;
   onFallback: (reason: string) => void;
+}
+
+const MODULE_LIFECYCLE = {
+  creations: 0,
+  disposals: 0,
+  contextLosses: 0,
+  restorations: 0,
+  activeContexts: 0,
+};
+
+export function getWebglLifecycleSnapshot() {
+  return { ...MODULE_LIFECYCLE };
 }
 
 function decodeBase64Into(b64: string, existing: Uint8Array | null, neededLen: number): Uint8Array {
@@ -51,9 +69,15 @@ export function LiquidGlassSurface({
   active,
   theme,
   pointerNormX,
+  veilAlphaOverride,
+  blurModeOverride,
+  contextLostHidden = false,
+  forceInitFailure = false,
   onLumaFlip,
   onSampleTiming,
   onRenderStats,
+  onContextLost,
+  onContextRestored,
   onFallback,
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -63,7 +87,15 @@ export function LiquidGlassSurface({
   const activeRef = useRef(active);
   const themeRef = useRef(theme);
   const pointerRef = useRef(pointerNormX);
-  const callbacksRef = useRef({ onLumaFlip, onSampleTiming, onRenderStats, onFallback });
+  const overridesRef = useRef({ veilAlphaOverride, blurModeOverride });
+  const callbacksRef = useRef({
+    onLumaFlip,
+    onSampleTiming,
+    onRenderStats,
+    onContextLost,
+    onContextRestored,
+    onFallback,
+  });
   const latestSampleRef = useRef<{
     rgba: Uint8Array;
     width: number;
@@ -75,7 +107,15 @@ export function LiquidGlassSurface({
   activeRef.current = active;
   themeRef.current = theme;
   pointerRef.current = pointerNormX;
-  callbacksRef.current = { onLumaFlip, onSampleTiming, onRenderStats, onFallback };
+  overridesRef.current = { veilAlphaOverride, blurModeOverride };
+  callbacksRef.current = {
+    onLumaFlip,
+    onSampleTiming,
+    onRenderStats,
+    onContextLost,
+    onContextRestored,
+    onFallback,
+  };
 
   const drawLatest = () => {
     const renderer = rendererRef.current;
@@ -86,7 +126,10 @@ export function LiquidGlassSurface({
     const cw = canvas.clientWidth || 720;
     const ch = canvas.clientHeight || themeRef.current.dockHeight || 60;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const shaderCfg = buildDockShaderConfig(themeRef.current, isLightRef.current);
+    const shaderCfg = buildDockShaderConfig(themeRef.current, isLightRef.current, {
+      veilAlphaOverride: overridesRef.current.veilAlphaOverride,
+      blurModeOverride: overridesRef.current.blurModeOverride,
+    });
 
     const timings = renderer.renderFrame({
       rgba: latest.rgba,
@@ -115,17 +158,34 @@ export function LiquidGlassSurface({
     if (!canvas) return;
     let disposed = false;
 
+    if (forceInitFailure) {
+      callbacksRef.current.onFallback("Simulated WebGL initialization failure");
+      return;
+    }
+
     try {
-      rendererRef.current = new LiquidGlassRenderer(canvas, {
+      const instance = new LiquidGlassRenderer(canvas, {
         onContextLost: () => {
+          MODULE_LIFECYCLE.contextLosses += 1;
           if (!disposed) {
-            callbacksRef.current.onFallback("WebGL context lost");
+            if (callbacksRef.current.onContextLost) {
+              callbacksRef.current.onContextLost();
+            } else {
+              callbacksRef.current.onFallback("WebGL context lost");
+            }
           }
         },
         onContextRestored: () => {
-          if (!disposed) drawLatest();
+          MODULE_LIFECYCLE.restorations += 1;
+          if (!disposed) {
+            callbacksRef.current.onContextRestored?.();
+            drawLatest();
+          }
         },
       });
+      rendererRef.current = instance;
+      MODULE_LIFECYCLE.creations += 1;
+      MODULE_LIFECYCLE.activeContexts += 1;
     } catch (err) {
       const msg = err instanceof Error ? err.message : "WebGL initialization failed";
       callbacksRef.current.onFallback(msg);
@@ -135,15 +195,39 @@ export function LiquidGlassSurface({
     const onResize = () => drawLatest();
     window.addEventListener("resize", onResize);
 
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => drawLatest()) : null;
+    ro?.observe(canvas);
+
+    let loseExt: WEBGL_lose_context | null = null;
+    if (import.meta.env.DEV) {
+      loseExt = rendererRef.current.gl.getExtension("WEBGL_lose_context");
+      (window as unknown as Record<string, unknown>).__LIQUID_WEBGL_QA__ = {
+        loseContext: () => loseExt?.loseContext(),
+        restoreContext: () => loseExt?.restoreContext(),
+        getState: () => ({
+          ...MODULE_LIFECYCLE,
+          ...(rendererRef.current?.getDebugState() ?? { disposed: true }),
+        }),
+      };
+    }
+
     return () => {
       disposed = true;
       window.removeEventListener("resize", onResize);
-      rendererRef.current?.dispose();
-      rendererRef.current = null;
+      ro?.disconnect();
+      if (rendererRef.current) {
+        rendererRef.current.dispose();
+        rendererRef.current = null;
+        MODULE_LIFECYCLE.disposals += 1;
+        MODULE_LIFECYCLE.activeContexts = Math.max(0, MODULE_LIFECYCLE.activeContexts - 1);
+      }
+      if (import.meta.env.DEV) {
+        delete (window as unknown as Record<string, unknown>).__LIQUID_WEBGL_QA__;
+      }
     };
-  }, []);
+  }, [forceInitFailure]);
 
-  // Fast shader-only re-composite when theme or pointer specular changes without re-sampling desktop
+  // Fast shader-only re-composite when theme, overrides, or pointer specular changes
   useEffect(() => {
     if (active) {
       drawLatest();
@@ -156,12 +240,14 @@ export function LiquidGlassSurface({
     theme.dockHeight,
     theme.dockMode,
     theme.blurMode,
+    veilAlphaOverride,
+    blurModeOverride,
     pointerNormX,
   ]);
 
   // Preserve 11Hz (90ms) native desktop sampling
   useEffect(() => {
-    if (!active) return;
+    if (!active || forceInitFailure) return;
     let mounted = true;
     let inFlight = false;
 
@@ -225,7 +311,7 @@ export function LiquidGlassSurface({
     <canvas
       ref={canvasRef}
       className="liquid-backdrop-canvas"
-      style={{ borderRadius: radius }}
+      style={{ borderRadius: radius, opacity: contextLostHidden ? 0 : 1 }}
     />
   );
 }

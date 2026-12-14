@@ -307,7 +307,7 @@ export default function App() {
           borderRadius: theme.dockMode === "appbar" ? 0 : theme.cornerRadius,
           backgroundColor: `rgba(${tintRgb}, ${theme.glassOpacity})`,
           borderColor: isLightBackdrop
-            ? `rgba(15, 23, 42, ${Math.min(0.22, theme.borderOpacity)})`
+            ? `rgba(15, 23, 42, 0.14)`
             : `rgba(255, 255, 255, ${theme.borderOpacity})`,
           ["--spot-x" as string]: `${spotX}%`,
         }}

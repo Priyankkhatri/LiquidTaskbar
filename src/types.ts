@@ -1,6 +1,7 @@
 export type DockMode = "floating" | "appbar";
 export type DockEdge = "bottom" | "top";
 export type BlurMode = "none" | "acrylic" | "blur";
+export type ThemePresetName = "Clear Glass" | "Smoked Glass" | "Ice Crystal" | "Pure Minimal";
 
 export interface ThemeConfig {
   presetName: string;

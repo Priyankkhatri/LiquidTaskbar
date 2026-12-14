@@ -81,7 +81,7 @@ fn png_chunk(tag: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
 }
 
-fn encode_rgba_png_data_url(width: u32, height: u32, rgba: &[u8]) -> String {
+fn encode_rgba_png_bytes(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let mut raw = Vec::with_capacity((width as usize * 4 + 1) * height as usize);
     for y in 0..height as usize {
         raw.push(0); // filter type 0
@@ -89,12 +89,11 @@ fn encode_rgba_png_data_url(width: u32, height: u32, rgba: &[u8]) -> String {
         raw.extend_from_slice(&rgba[row_start..row_start + width as usize * 4]);
     }
 
-    // Uncompressed zlib stream (stored block)
     let mut zlib = Vec::with_capacity(raw.len() + 16);
     zlib.push(0x78);
     zlib.push(0x01);
     let len = raw.len() as u16;
-    zlib.push(0x01); // BFINAL=1, BTYPE=00
+    zlib.push(0x01);
     zlib.extend_from_slice(&len.to_le_bytes());
     zlib.extend_from_slice(&(!len).to_le_bytes());
     zlib.extend_from_slice(&raw);
@@ -106,16 +105,26 @@ fn encode_rgba_png_data_url(width: u32, height: u32, rgba: &[u8]) -> String {
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.push(8); // bit depth
-    ihdr.push(6); // RGBA
+    ihdr.push(8);
+    ihdr.push(6);
     ihdr.push(0);
     ihdr.push(0);
     ihdr.push(0);
     png_chunk(b"IHDR", &ihdr, &mut png);
     png_chunk(b"IDAT", &zlib, &mut png);
     png_chunk(b"IEND", &[], &mut png);
+    png
+}
 
+fn encode_rgba_png_data_url(width: u32, height: u32, rgba: &[u8]) -> String {
+    let png = encode_rgba_png_bytes(width, height, rgba);
     format!("data:image/png;base64,{}", crate::utils::encode_base64(&png))
+}
+
+#[cfg(debug_assertions)]
+pub fn save_rgba_png(path: &str, width: u32, height: u32, rgba: &[u8]) -> std::io::Result<()> {
+    let png = encode_rgba_png_bytes(width, height, rgba);
+    std::fs::write(path, png)
 }
 
 unsafe fn hicon_to_data_url(hicon: HICON) -> Option<String> {

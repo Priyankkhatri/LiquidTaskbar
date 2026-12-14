@@ -292,6 +292,24 @@ mod tests {
     fn tray_hidden_flag_starts_false_or_matches_state() {
         let _ = is_native_taskbar_hidden();
     }
+
+    #[test]
+    fn benchmark_backdrop_capture_latency() {
+        let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow() };
+        let mut samples = Vec::with_capacity(30);
+        for _ in 0..30 {
+            if let Some(s) = capture_dock_backdrop(hwnd) {
+                samples.push(s.capture_us);
+            }
+        }
+        assert!(!samples.is_empty());
+        samples.sort_unstable();
+        let sum: u64 = samples.iter().sum();
+        let avg = sum / samples.len() as u64;
+        let p95 = samples[(samples.len() * 95 / 100).min(samples.len() - 1)];
+        let max = *samples.last().unwrap();
+        println!("capture_us (n={}): avg={}us, p95={}us, max={}us", samples.len(), avg, p95, max);
+    }
 }
 
 #[derive(Serialize)]

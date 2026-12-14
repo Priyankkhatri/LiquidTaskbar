@@ -1,5 +1,6 @@
 use serde::Serialize;
 use std::ffi::c_void;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -8,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, DuplicateHandle, BOOL, DUPLICATE_HANDLE_OPTIONS, HANDLE, HWND, LPARAM, POINT,
-    RECT,
+    RECT, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
@@ -19,7 +20,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
 };
-use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, SetEvent, PROCESS_SYNCHRONIZE};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, SetEvent, WaitForMultipleObjects,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
@@ -60,9 +64,32 @@ static NATIVE_TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static EXCLUDE_FROM_CAPTURE: AtomicBool = AtomicBool::new(false);
 static MAIN_DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 static RECOVERY_INSTALLED: AtomicBool = AtomicBool::new(false);
+const WATCHDOG_READY_TIMEOUT_MS: u32 = 1800;
+
 static WATCHDOG_SEQ: AtomicU64 = AtomicU64::new(1);
 static SAVED_WORK_AREA: OnceLock<Mutex<Option<RECT>>> = OnceLock::new();
 static WATCHDOG_STATE: OnceLock<Mutex<Option<WatchdogHandle>>> = OnceLock::new();
+static WATCHDOG_LAST_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchdogStatus {
+    pub active: bool,
+    pub pid: Option<u32>,
+    pub last_error: Option<String>,
+    pub safe_mode: bool,
+    pub native_taskbar_hidden: bool,
+}
+
+fn watchdog_last_error() -> &'static Mutex<Option<String>> {
+    WATCHDOG_LAST_ERROR.get_or_init(|| Mutex::new(None))
+}
+
+fn set_watchdog_error(err: Option<String>) {
+    if let Ok(mut g) = watchdog_last_error().lock() {
+        *g = err;
+    }
+}
 
 struct WatchdogHandle {
     child: Child,
@@ -85,9 +112,14 @@ fn resolve_watchdog_exe() -> Option<PathBuf> {
     if direct.exists() {
         return Some(direct);
     }
-    let parent = dir.parent()?.join("taskbar-watchdog.exe");
-    if parent.exists() {
-        return Some(parent);
+    #[cfg(debug_assertions)]
+    {
+        if let Some(parent) = dir.parent() {
+            let parent_bin = parent.join("taskbar-watchdog.exe");
+            if parent_bin.exists() {
+                return Some(parent_bin);
+            }
+        }
     }
     None
 }
@@ -115,13 +147,16 @@ fn get_or_capture_work_area() -> Option<RECT> {
     None
 }
 
-pub fn ensure_watchdog_started() -> bool {
+pub fn ensure_watchdog_started() -> Result<(), String> {
     let Ok(mut guard) = watchdog_state().lock() else {
-        return false;
+        let msg = "watchdog_state_mutex_poisoned".to_string();
+        set_watchdog_error(Some(msg.clone()));
+        return Err(msg);
     };
     if let Some(ref mut existing) = *guard {
         if matches!(existing.child.try_wait(), Ok(None)) {
-            return true;
+            set_watchdog_error(None);
+            return Ok(());
         }
         unsafe {
             let _ = CloseHandle(HANDLE(existing.stop_event_raw as *mut c_void));
@@ -129,19 +164,46 @@ pub fn ensure_watchdog_started() -> bool {
         *guard = None;
     }
 
-    let Some(exe_path) = resolve_watchdog_exe() else {
-        eprintln!("taskbar-watchdog.exe not found; using in-process recovery hooks only.");
-        return false;
+    let orig = match get_or_capture_work_area() {
+        Some(r) => r,
+        None => {
+            let msg = "failed_to_capture_work_area".to_string();
+            set_watchdog_error(Some(msg.clone()));
+            return Err(msg);
+        }
     };
 
-    let orig = get_or_capture_work_area();
+    let Some(exe_path) = resolve_watchdog_exe() else {
+        let msg = "watchdog_executable_missing".to_string();
+        set_watchdog_error(Some(msg.clone()));
+        return Err(msg);
+    };
+
     let seq = WATCHDOG_SEQ.fetch_add(1, Ordering::SeqCst);
     let pid = std::process::id();
-    let event_name = format!("Local\\LiquidTaskbarWatchdogStop_{}_{}", pid, seq);
-    let wide = HSTRING::from(event_name.as_str());
-    let stop_handle = match unsafe { CreateEventW(None, true, false, &wide) } {
+    let stop_event_name = format!("Local\\LiquidTaskbarWatchdogStop_{}_{}", pid, seq);
+    let ready_event_name = format!("Local\\LiquidTaskbarWatchdogReady_{}_{}", pid, seq);
+    let stop_wide = HSTRING::from(stop_event_name.as_str());
+    let ready_wide = HSTRING::from(ready_event_name.as_str());
+
+    let stop_handle = match unsafe { CreateEventW(None, true, false, &stop_wide) } {
         Ok(h) if !h.0.is_null() => h,
-        _ => return false,
+        _ => {
+            let msg = "watchdog_stop_event_create_failed".to_string();
+            set_watchdog_error(Some(msg.clone()));
+            return Err(msg);
+        }
+    };
+    let ready_handle = match unsafe { CreateEventW(None, true, false, &ready_wide) } {
+        Ok(h) if !h.0.is_null() => h,
+        _ => {
+            unsafe {
+                let _ = CloseHandle(stop_handle);
+            }
+            let msg = "watchdog_ready_event_create_failed".to_string();
+            set_watchdog_error(Some(msg.clone()));
+            return Err(msg);
+        }
     };
 
     let mut inherited_proc = HANDLE::default();
@@ -152,50 +214,86 @@ pub fn ensure_watchdog_started() -> bool {
             cur,
             cur,
             &mut inherited_proc,
-            PROCESS_SYNCHRONIZE.0,
+            PROCESS_SYNCHRONIZE.0 | PROCESS_QUERY_LIMITED_INFORMATION.0,
             true,
             DUPLICATE_HANDLE_OPTIONS(0),
         )
         .is_ok()
             && !inherited_proc.0.is_null()
     };
+    if !has_inherited_proc {
+        unsafe {
+            let _ = CloseHandle(ready_handle);
+            let _ = CloseHandle(stop_handle);
+        }
+        let msg = "parent_handle_duplicate_failed".to_string();
+        set_watchdog_error(Some(msg.clone()));
+        return Err(msg);
+    }
 
     let mut cmd = Command::new(exe_path);
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd.arg("--pid").arg(pid.to_string());
-    if has_inherited_proc {
-        cmd.arg("--parent-handle")
-            .arg((inherited_proc.0 as isize).to_string());
-    }
-    cmd.arg("--stop-event").arg(&event_name);
-    if let Some(r) = orig {
-        cmd.arg("--work-area")
-            .arg(format!("{},{},{},{}", r.left, r.top, r.right, r.bottom));
-    }
+    cmd.arg("--parent-handle")
+        .arg((inherited_proc.0 as isize).to_string());
+    cmd.arg("--stop-event").arg(&stop_event_name);
+    cmd.arg("--ready-event").arg(&ready_event_name);
+    cmd.arg("--work-area")
+        .arg(format!("{},{},{},{}", orig.left, orig.top, orig.right, orig.bottom));
 
     let spawn_res = cmd.spawn();
-    if has_inherited_proc {
-        unsafe {
-            let _ = CloseHandle(inherited_proc);
-        }
+    unsafe {
+        let _ = CloseHandle(inherited_proc);
     }
 
-    match spawn_res {
-        Ok(child) => {
-            *guard = Some(WatchdogHandle {
-                child,
-                stop_event_raw: stop_handle.0 as isize,
-            });
-            true
-        }
+    let mut child = match spawn_res {
+        Ok(c) => c,
         Err(err) => {
-            eprintln!("Failed to spawn taskbar-watchdog.exe: {err}");
             unsafe {
+                let _ = CloseHandle(ready_handle);
                 let _ = CloseHandle(stop_handle);
             }
-            false
+            let msg = format!("watchdog_spawn_failed: {err}");
+            set_watchdog_error(Some(msg.clone()));
+            return Err(msg);
         }
+    };
+
+    // Wait for explicit readiness acknowledgement OR premature child exit within bounded timeout.
+    let child_raw = HANDLE(child.as_raw_handle() as *mut c_void);
+    let wait_handles = [ready_handle, child_raw];
+    let wait_res = unsafe { WaitForMultipleObjects(&wait_handles, false, WATCHDOG_READY_TIMEOUT_MS) };
+    unsafe {
+        let _ = CloseHandle(ready_handle);
     }
+
+    if wait_res == WAIT_OBJECT_0 {
+        *guard = Some(WatchdogHandle {
+            child,
+            stop_event_raw: stop_handle.0 as isize,
+        });
+        set_watchdog_error(None);
+        return Ok(());
+    }
+
+    // Fail-closed: clean up child & stop event so we never leave orphaned or unready helpers.
+    if wait_res != WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    unsafe {
+        let _ = CloseHandle(stop_handle);
+    }
+
+    let msg = if wait_res == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+        "watchdog_exited_before_ready".to_string()
+    } else if wait_res == WAIT_EVENT(WAIT_TIMEOUT.0) {
+        "watchdog_ready_timeout".to_string()
+    } else {
+        format!("watchdog_handshake_wait_failed: {}", wait_res.0)
+    };
+    set_watchdog_error(Some(msg.clone()));
+    Err(msg)
 }
 
 pub fn stop_watchdog() {
@@ -222,16 +320,19 @@ pub fn stop_watchdog() {
     let _ = h.child.wait();
 }
 
-#[allow(dead_code)]
-pub fn watchdog_status() -> (bool, Option<u32>) {
-    if let Ok(mut guard) = watchdog_state().lock() {
-        if let Some(ref mut h) = *guard {
-            if matches!(h.child.try_wait(), Ok(None)) {
-                return (true, Some(h.child.id()));
-            }
-        }
+pub fn get_watchdog_status() -> WatchdogStatus {
+    let (active, pid) = watchdog_status();
+    let last_error = watchdog_last_error()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    WatchdogStatus {
+        active,
+        pid,
+        last_error,
+        safe_mode: !active && !NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst),
+        native_taskbar_hidden: NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst),
     }
-    (false, None)
 }
 
 fn saved_work_area() -> &'static Mutex<Option<RECT>> {
@@ -310,11 +411,39 @@ unsafe extern "system" fn enum_tray_windows_cb(hwnd: HWND, lparam: LPARAM) -> BO
     BOOL(1)
 }
 
-pub fn set_native_taskbar_visible(visible: bool) {
+pub fn watchdog_status() -> (bool, Option<u32>) {
+    if let Ok(mut guard) = watchdog_state().lock() {
+        if let Some(ref mut h) = *guard {
+            if matches!(h.child.try_wait(), Ok(None)) {
+                return (true, Some(h.child.id()));
+            }
+        }
+    }
+    (false, None)
+}
+
+pub fn set_native_taskbar_visible(visible: bool) -> bool {
     if !visible {
-        // Launch independent watchdog BEFORE hiding native Shell_TrayWnd or changing work area
-        let _ = get_or_capture_work_area();
-        let _ = ensure_watchdog_started();
+        // Fail-closed startup: work area capture + watchdog spawn + readiness handshake must ALL succeed
+        // BEFORE hiding Shell_TrayWnd or altering SPI_SETWORKAREA.
+        if get_or_capture_work_area().is_none() {
+            set_watchdog_error(Some("failed_to_capture_work_area".to_string()));
+            eprintln!("[LiquidTaskbar][SAFE_MODE] Work area capture failed; keeping native Shell_TrayWnd visible.");
+            NATIVE_TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
+            return false;
+        }
+        if let Err(reason) = ensure_watchdog_started() {
+            if !NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst) {
+                if let Ok(mut g) = saved_work_area().lock() {
+                    *g = None;
+                }
+            }
+            eprintln!(
+                "[LiquidTaskbar][SAFE_MODE] Watchdog failed to initialize ({reason}); keeping native Shell_TrayWnd and work area untouched."
+            );
+            NATIVE_TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
+            return false;
+        }
     } else {
         stop_watchdog();
     }
@@ -333,6 +462,7 @@ pub fn set_native_taskbar_visible(visible: bool) {
         }
     }
     NATIVE_TASKBAR_HIDDEN.store(!visible, Ordering::SeqCst);
+    true
 }
 
 pub fn restore_shell_on_termination() {
@@ -388,7 +518,13 @@ pub fn start_tray_guard() {
     std::thread::spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_millis(600));
         if NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst) {
-            let _ = ensure_watchdog_started();
+            if let Err(reason) = ensure_watchdog_started() {
+                eprintln!(
+                    "[LiquidTaskbar][SAFE_MODE] Watchdog respawn failed ({reason}); restoring native Shell_TrayWnd."
+                );
+                let _ = set_native_taskbar_visible(true);
+                continue;
+            }
             unsafe {
                 if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
                     if !primary.0.is_null() && IsWindowVisible(primary).as_bool() {

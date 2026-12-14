@@ -49,6 +49,7 @@ export default function App() {
   const [isLightBackdrop, setIsLightBackdrop] = useState(false);
   const [runAtStartup, setRunAtStartup] = useState(false);
   const [mem, setMem] = useState<MemoryMetrics | null>(null);
+  const [captureUs, setCaptureUs] = useState<number | null>(null);
   const [spotX, setSpotX] = useState(50);
 
   const mouseX = useMotionValue(Infinity);
@@ -274,6 +275,7 @@ export default function App() {
           <CustomizerPanel
             theme={theme}
             runAtStartup={runAtStartup}
+            captureUs={customizerOpen ? captureUs : null}
             onToggleStartup={(enable) => {
               invoke<boolean>("set_run_at_startup", { enable })
                 .then(setRunAtStartup)
@@ -339,6 +341,7 @@ export default function App() {
           glassOpacity={theme.glassOpacity}
           borderRadius={theme.dockMode === "appbar" ? 0 : theme.cornerRadius}
           onLumaFlip={handleLumaFlip}
+          onSampleTiming={customizerOpen ? setCaptureUs : undefined}
         />
 
         {theme.refractionStrength > 0 && (

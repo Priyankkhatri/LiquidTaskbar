@@ -32,12 +32,26 @@ interface FBOSet {
 type UniformMap = Record<string, WebGLUniformLocation | null>;
 
 export interface RenderFrameTimings {
-  uploadUs: number;
-  blurUs: number;
-  shaderUs: number;
-  totalUs: number;
+  submitUploadUs: number;
+  submitBlurUs: number;
+  submitShaderUs: number;
+  submitTotalUs: number;
+  gpuElapsedUs: number | null;
+  gpuTimerSupported: boolean;
   skippedUpload: boolean;
   skippedBlur: boolean;
+}
+
+interface ExtDisjointTimerQuery {
+  QUERY_RESULT_AVAILABLE_EXT: number;
+  QUERY_RESULT_EXT: number;
+  TIME_ELAPSED_EXT: number;
+  GPU_DISJOINT_EXT: number;
+  createQueryEXT(): unknown;
+  deleteQueryEXT(query: unknown): void;
+  beginQueryEXT(target: number, query: unknown): void;
+  endQueryEXT(target: number): void;
+  getQueryObjectEXT(query: unknown, pname: number): unknown;
 }
 
 export interface LiquidGlassRendererCallbacks {
@@ -71,6 +85,10 @@ export class LiquidGlassRenderer {
   private fboW = 0;
   private fboH = 0;
 
+  private timerExt: ExtDisjointTimerQuery | null = null;
+  private pendingQueries: unknown[] = [];
+  private lastGpuElapsedUs: number | null = null;
+
   contextLost = false;
 
   private readonly handleContextLost: (e: Event) => void;
@@ -93,10 +111,13 @@ export class LiquidGlassRenderer {
 
     this.initPrograms();
     this.initBuffers();
+    this.initTimerExtension();
 
     this.handleContextLost = (e: Event) => {
       e.preventDefault();
       this.contextLost = true;
+      this.pendingQueries = [];
+      this.lastGpuElapsedUs = null;
       this.callbacks.onContextLost?.();
     };
 
@@ -104,9 +125,12 @@ export class LiquidGlassRenderer {
       this.contextLost = false;
       this.fboSet = null;
       this.bgTex = null;
+      this.pendingQueries = [];
+      this.lastGpuElapsedUs = null;
       this.invalidateCache();
       this.initPrograms();
       this.initBuffers();
+      this.initTimerExtension();
       this.callbacks.onContextRestored?.();
     };
 
@@ -180,8 +204,11 @@ export class LiquidGlassRenderer {
       Math.abs(config.blurAmount - this.lastBlurAmount) > 1e-4 ||
       config.blurIterations !== this.lastBlurIterations;
 
-    let uploadUs = 0;
-    let blurUs = 0;
+    let submitUploadUs = 0;
+    let submitBlurUs = 0;
+
+    this.pollGpuTimers();
+    const activeQuery = this.beginGpuTimer();
 
     if (sampleChanged) {
       const tUp = performance.now();
@@ -221,7 +248,7 @@ export class LiquidGlassRenderer {
       this.lastFrameHash = frameHash;
       this.lastSampleW = sampleWidth;
       this.lastSampleH = sampleHeight;
-      uploadUs = (performance.now() - tUp) * 1000;
+      submitUploadUs = (performance.now() - tUp) * 1000;
     }
 
     if (blurChanged) {
@@ -259,7 +286,7 @@ export class LiquidGlassRenderer {
 
       this.lastBlurAmount = config.blurAmount;
       this.lastBlurIterations = config.blurIterations;
-      blurUs = (performance.now() - tBlur) * 1000;
+      submitBlurUs = (performance.now() - tBlur) * 1000;
     }
 
     const tShader = performance.now();
@@ -311,15 +338,28 @@ export class LiquidGlassRenderer {
 
     this.drawQuad(this.glassP, this.panelBuf);
     gl.disable(gl.BLEND);
-    const shaderUs = (performance.now() - tShader) * 1000;
+    this.endGpuTimer(activeQuery);
+    const submitShaderUs = (performance.now() - tShader) * 1000;
 
     return {
-      uploadUs: Math.round(uploadUs),
-      blurUs: Math.round(blurUs),
-      shaderUs: Math.round(shaderUs),
-      totalUs: Math.round((performance.now() - tStart) * 1000),
+      submitUploadUs: Math.round(submitUploadUs),
+      submitBlurUs: Math.round(submitBlurUs),
+      submitShaderUs: Math.round(submitShaderUs),
+      submitTotalUs: Math.round((performance.now() - tStart) * 1000),
+      gpuElapsedUs: this.lastGpuElapsedUs,
+      gpuTimerSupported: this.timerExt !== null,
       skippedUpload: !sampleChanged,
       skippedBlur: !blurChanged,
+    };
+  }
+
+  getDebugState() {
+    return {
+      contextLost: this.contextLost,
+      fboW: this.fboW,
+      fboH: this.fboH,
+      pendingQueries: this.pendingQueries.length,
+      gpuTimerSupported: this.timerExt !== null,
     };
   }
 
@@ -328,6 +368,12 @@ export class LiquidGlassRenderer {
     this.canvas.removeEventListener("webglcontextrestored", this.handleContextRestored);
     if (!this.contextLost) {
       const gl = this.gl;
+      if (this.timerExt) {
+        for (const q of this.pendingQueries) {
+          this.timerExt.deleteQueryEXT(q);
+        }
+      }
+      this.pendingQueries = [];
       if (this.fboSet) {
         this.freeFBOSet(this.fboSet);
         this.fboSet = null;
@@ -342,6 +388,46 @@ export class LiquidGlassRenderer {
       if (this.blurP) gl.deleteProgram(this.blurP);
       if (this.glassP) gl.deleteProgram(this.glassP);
     }
+  }
+
+  private initTimerExtension(): void {
+    this.timerExt = this.gl.getExtension("EXT_disjoint_timer_query") as ExtDisjointTimerQuery | null;
+  }
+
+  private pollGpuTimers(): void {
+    const ext = this.timerExt;
+    if (!ext || this.pendingQueries.length === 0) return;
+    if (this.gl.getParameter(ext.GPU_DISJOINT_EXT)) {
+      for (const q of this.pendingQueries) ext.deleteQueryEXT(q);
+      this.pendingQueries = [];
+      return;
+    }
+    while (this.pendingQueries.length > 0) {
+      const q = this.pendingQueries[0];
+      const available = Boolean(ext.getQueryObjectEXT(q, ext.QUERY_RESULT_AVAILABLE_EXT));
+      if (!available) break;
+      const ns = Number(ext.getQueryObjectEXT(q, ext.QUERY_RESULT_EXT));
+      ext.deleteQueryEXT(q);
+      this.pendingQueries.shift();
+      if (Number.isFinite(ns) && ns >= 0) {
+        this.lastGpuElapsedUs = Math.round(ns / 1000);
+      }
+    }
+  }
+
+  private beginGpuTimer(): unknown | null {
+    const ext = this.timerExt;
+    if (!ext || this.pendingQueries.length >= 4) return null;
+    const q = ext.createQueryEXT();
+    if (!q) return null;
+    ext.beginQueryEXT(ext.TIME_ELAPSED_EXT, q);
+    return q;
+  }
+
+  private endGpuTimer(q: unknown | null): void {
+    if (!q || !this.timerExt) return;
+    this.timerExt.endQueryEXT(this.timerExt.TIME_ELAPSED_EXT);
+    this.pendingQueries.push(q);
   }
 
   private initPrograms(): void {

@@ -8,7 +8,7 @@
 ## 2. Win32 Shell & Multi-Monitor Safety (`src-tauri/src/win32_shell.rs`)
 - **Primary Taskbar:** Hides `Shell_TrayWnd`, sets `ABM_SETSTATE(ABS_AUTOHIDE)`, and expands `SPI_SETWORKAREA` to the full monitor bounds in floating mode. Everything is restored on `RunEvent::Exit`.
 - **Secondary Monitor (`DISPLAY6`):** `Shell_SecondaryTrayWnd` is explicitly preserved (`SW_SHOWNOACTIVATE`) until a dedicated multi-monitor dock instance is implemented.
-- **Backdrop Sampling:** Uses GDI `StretchBlt` (`96×12` downsampled) on either the window rect (when `WDA_EXCLUDEFROMCAPTURE` is enabled) or the `14px` strip immediately above the dock (when OBS-visible `WDA_NONE` is active).
+- **Backdrop Sampling:** Uses GDI `StretchBlt` (configurable, selected **`512×48`** production default with 64-bit FNV-1a `frame_hash`) on either the window rect (when `WDA_EXCLUDEFROMCAPTURE` is enabled) or the `14px` strip immediately above the dock (when OBS-visible `WDA_NONE` is active), feeding a single reusable WebGL 1 shader pipeline (`LiquidGlassRenderer`) with automatic Canvas 2D fallback (`LiquidBackdropCanvas`).
 
 ## 3. Hover Physics (`src/components/DockItem.tsx`)
 - Fixed `baseSize × baseSize` layout dimensions (`flex-shrink: 0`) ensure zero sibling displacement or layout reflow.

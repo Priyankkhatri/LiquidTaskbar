@@ -8,3 +8,4 @@
 - Live Liquid Glass Studio, pinned apps, context menu, media controls, volume wheel, RAM pill, and startup toggle.
 - Stage 5 / 5.1 optical refinement: `256×24` desktop sampling, `18px` background text suppression, 3-band curved meniscus lensing, and Fresnel rim tuning.
 - Stage 5.2 verification: Z-order verified (`dockAboveBg = True`), precomputed `256×24` pill-lens UV LUT (`lensLut.ts`), and quantitative displacement/contrast QA harness.
+- Stage 5.3 production-path verification: debug-only Phase A (`freeze` under `WDA_EXCLUDEFROMCAPTURE`) / Phase B (`reveal`) capture bridge, LUT identity/symmetry audit (`validate-lens-lut.mjs`), `14px` spatially varying diffusion (`0.85` light / `0.90` dark), vertical (`+4px`/`-2px`) & cap (`-14px`/`+2px`) meniscus displacement measurements, and Edge Canvas / CPU / GPU telemetry.

@@ -1,8 +1,9 @@
 use serde::Serialize;
 use std::ffi::c_void;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -19,6 +20,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
+};
+use windows::Win32::System::Diagnostics::Debug::{
+    SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, THREAD_ERROR_MODE,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, SetEvent, WaitForMultipleObjects,
@@ -88,6 +92,100 @@ fn watchdog_last_error() -> &'static Mutex<Option<String>> {
 fn set_watchdog_error(err: Option<String>) {
     if let Ok(mut g) = watchdog_last_error().lock() {
         *g = err;
+    }
+}
+
+/// Suppresses OS-level critical/loader modal dialogs (such as "Unsupported 16-Bit Application")
+/// as an additional defense-in-depth layer alongside explicit PE32+ validation.
+pub fn apply_process_error_mode_safeguard() {
+    unsafe {
+        let prev = SetErrorMode(THREAD_ERROR_MODE(0));
+        let _ = SetErrorMode(prev | SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+    }
+}
+
+/// Validates that `path` is a non-truncated 64-bit AMD64 PE32+ executable image
+/// (`MZ` + `PE\0\0` + Machine `0x8664` + Executable bit + OptionalHeader magic `0x020B`)
+/// BEFORE invoking `CreateProcess`, preventing NTVDM/16-bit loader popups on malformed files.
+pub fn validate_pe_executable(path: &Path) -> Result<(), String> {
+    const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+    const IMAGE_FILE_EXECUTABLE_IMAGE: u16 = 0x0002;
+    const IMAGE_FILE_DLL: u16 = 0x2000;
+    const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020B;
+
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| format!("watchdog_open_failed: {e}"))?;
+    let file_len = f
+        .metadata()
+        .map_err(|e| format!("watchdog_metadata_failed: {e}"))?
+        .len();
+    if file_len < 64 {
+        return Err("watchdog_invalid_mz_signature".to_string());
+    }
+
+    let mut dos = [0u8; 64];
+    f.read_exact(&mut dos)
+        .map_err(|_| "watchdog_truncated_dos_header".to_string())?;
+    if &dos[0..2] != b"MZ" {
+        return Err("watchdog_invalid_mz_signature".to_string());
+    }
+
+    let e_lfanew = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
+    if e_lfanew < 64 || e_lfanew.saturating_add(26) > file_len {
+        return Err("watchdog_truncated_pe_header".to_string());
+    }
+
+    f.seek(SeekFrom::Start(e_lfanew))
+        .map_err(|_| "watchdog_truncated_pe_header".to_string())?;
+    let mut nt = [0u8; 26];
+    f.read_exact(&mut nt)
+        .map_err(|_| "watchdog_truncated_pe_header".to_string())?;
+
+    if &nt[0..4] != b"PE\0\0" {
+        return Err("watchdog_invalid_pe_signature".to_string());
+    }
+
+    let machine = u16::from_le_bytes([nt[4], nt[5]]);
+    if machine != IMAGE_FILE_MACHINE_AMD64 {
+        return Err(format!("watchdog_unsupported_machine_arch: 0x{machine:04x}"));
+    }
+
+    let size_of_opt = u16::from_le_bytes([nt[20], nt[21]]) as u64;
+    if size_of_opt < 24
+        || e_lfanew
+            .saturating_add(24)
+            .saturating_add(size_of_opt)
+            > file_len
+    {
+        return Err("watchdog_truncated_pe_header".to_string());
+    }
+
+    let characteristics = u16::from_le_bytes([nt[22], nt[23]]);
+    if (characteristics & IMAGE_FILE_EXECUTABLE_IMAGE) == 0
+        || (characteristics & IMAGE_FILE_DLL) != 0
+    {
+        return Err("watchdog_not_executable_image".to_string());
+    }
+
+    let opt_magic = u16::from_le_bytes([nt[24], nt[25]]);
+    if opt_magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC {
+        return Err(format!("watchdog_not_pe32_plus: 0x{opt_magic:04x}"));
+    }
+
+    Ok(())
+}
+
+fn write_shell_status_snapshot() {
+    let Ok(path) = std::env::var("LIQUID_TASKBAR_SHELL_STATUS_PATH") else {
+        return;
+    };
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let st = get_watchdog_status();
+    if let Ok(json) = serde_json::to_string(&st) {
+        let _ = std::fs::write(trimmed, json);
     }
 }
 
@@ -178,6 +276,13 @@ pub fn ensure_watchdog_started() -> Result<(), String> {
         set_watchdog_error(Some(msg.clone()));
         return Err(msg);
     };
+
+    if let Err(reason) = validate_pe_executable(&exe_path) {
+        set_watchdog_error(Some(reason.clone()));
+        return Err(reason);
+    }
+
+    apply_process_error_mode_safeguard();
 
     let seq = WATCHDOG_SEQ.fetch_add(1, Ordering::SeqCst);
     let pid = std::process::id();
@@ -430,6 +535,7 @@ pub fn set_native_taskbar_visible(visible: bool) -> bool {
             set_watchdog_error(Some("failed_to_capture_work_area".to_string()));
             eprintln!("[LiquidTaskbar][SAFE_MODE] Work area capture failed; keeping native Shell_TrayWnd visible.");
             NATIVE_TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
+            write_shell_status_snapshot();
             return false;
         }
         if let Err(reason) = ensure_watchdog_started() {
@@ -442,6 +548,7 @@ pub fn set_native_taskbar_visible(visible: bool) -> bool {
                 "[LiquidTaskbar][SAFE_MODE] Watchdog failed to initialize ({reason}); keeping native Shell_TrayWnd and work area untouched."
             );
             NATIVE_TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
+            write_shell_status_snapshot();
             return false;
         }
     } else {
@@ -462,6 +569,7 @@ pub fn set_native_taskbar_visible(visible: bool) -> bool {
         }
     }
     NATIVE_TASKBAR_HIDDEN.store(!visible, Ordering::SeqCst);
+    write_shell_status_snapshot();
     true
 }
 
@@ -801,6 +909,93 @@ mod tests {
                 max
             );
         }
+    }
+
+    fn write_temp_pe_probe(name: &str, bytes: &[u8]) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "lt_pe_test_{}_{}_{}.exe",
+            std::process::id(),
+            name,
+            WATCHDOG_SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    fn build_synthetic_pe(machine: u16, characteristics: u16, opt_magic: u16, opt_size: u16) -> Vec<u8> {
+        let pe_offset: usize = 0x80;
+        let total_len = pe_offset + 24 + opt_size as usize;
+        let mut buf = vec![0u8; total_len];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[60..64].copy_from_slice(&(pe_offset as u32).to_le_bytes());
+        buf[pe_offset..pe_offset + 4].copy_from_slice(b"PE\0\0");
+        buf[pe_offset + 4..pe_offset + 6].copy_from_slice(&machine.to_le_bytes());
+        buf[pe_offset + 20..pe_offset + 22].copy_from_slice(&opt_size.to_le_bytes());
+        buf[pe_offset + 22..pe_offset + 24].copy_from_slice(&characteristics.to_le_bytes());
+        buf[pe_offset + 24..pe_offset + 26].copy_from_slice(&opt_magic.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn pe_validator_accepts_current_64bit_exe() {
+        let cur = std::env::current_exe().unwrap();
+        assert_eq!(validate_pe_executable(&cur), Ok(()));
+    }
+
+    #[test]
+    fn pe_validator_rejects_non_mz_corrupt_bytes() {
+        let p = write_temp_pe_probe("non_mz", b"CORRUPT_NON_PE_BINARY");
+        let res = validate_pe_executable(&p);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(res, Err("watchdog_invalid_mz_signature".to_string()));
+    }
+
+    #[test]
+    fn pe_validator_rejects_bad_pe_signature() {
+        let mut buf = build_synthetic_pe(0x8664, 0x0002, 0x020B, 240);
+        buf[0x80..0x84].copy_from_slice(b"BAD!");
+        let p = write_temp_pe_probe("bad_pe", &buf);
+        let res = validate_pe_executable(&p);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(res, Err("watchdog_invalid_pe_signature".to_string()));
+    }
+
+    #[test]
+    fn pe_validator_rejects_truncated_pe_header() {
+        let mut buf = vec![0u8; 90];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[60..64].copy_from_slice(&(0x80u32).to_le_bytes());
+        let p = write_temp_pe_probe("trunc", &buf);
+        let res = validate_pe_executable(&p);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(res, Err("watchdog_truncated_pe_header".to_string()));
+    }
+
+    #[test]
+    fn pe_validator_rejects_non_amd64_machine() {
+        let buf = build_synthetic_pe(0x014C, 0x0002, 0x010B, 224);
+        let p = write_temp_pe_probe("x86", &buf);
+        let res = validate_pe_executable(&p);
+        let _ = std::fs::remove_file(&p);
+        assert!(res.unwrap_err().starts_with("watchdog_unsupported_machine_arch"));
+    }
+
+    #[test]
+    fn pe_validator_rejects_pe32_not_pe32_plus() {
+        let buf = build_synthetic_pe(0x8664, 0x0002, 0x010B, 240);
+        let p = write_temp_pe_probe("pe32", &buf);
+        let res = validate_pe_executable(&p);
+        let _ = std::fs::remove_file(&p);
+        assert!(res.unwrap_err().starts_with("watchdog_not_pe32_plus"));
+    }
+
+    #[test]
+    fn pe_validator_rejects_dll_image() {
+        let buf = build_synthetic_pe(0x8664, 0x2002, 0x020B, 240);
+        let p = write_temp_pe_probe("dll", &buf);
+        let res = validate_pe_executable(&p);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(res, Err("watchdog_not_executable_image".to_string()));
     }
 }
 

@@ -1,0 +1,180 @@
+mod win32_shell;
+mod win32_system;
+mod win32_windows;
+
+use serde::Serialize;
+use tauri::{Manager, RunEvent};
+use windows::Win32::Foundation::HWND;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DockEnvironment {
+    windows: Vec<win32_windows::OpenWindowInfo>,
+    is_fullscreen: bool,
+    cursor_at_bottom: bool,
+}
+
+fn get_main_hwnd(app: &tauri::AppHandle) -> Option<HWND> {
+    let win = app.get_webview_window("main")?;
+    win.hwnd().ok().map(|h| HWND(h.0))
+}
+
+#[tauri::command]
+fn set_native_taskbar_hidden(hidden: bool) -> bool {
+    win32_shell::set_native_taskbar_visible(!hidden);
+    win32_shell::is_native_taskbar_hidden()
+}
+
+#[tauri::command]
+fn get_native_taskbar_hidden() -> bool {
+    win32_shell::is_native_taskbar_hidden()
+}
+
+#[tauri::command]
+fn configure_dock(
+    app: tauri::AppHandle,
+    mode: String,
+    edge: String,
+    width: i32,
+    height: i32,
+    dock_height: Option<i32>,
+    margin_bottom: i32,
+) {
+    if let Some(hwnd) = get_main_hwnd(&app) {
+        win32_shell::position_dock(
+            hwnd,
+            &mode,
+            &edge,
+            width,
+            height,
+            dock_height.unwrap_or(height),
+            margin_bottom,
+        );
+    }
+}
+
+#[tauri::command]
+fn set_dock_visible(app: tauri::AppHandle, visible: bool) {
+    if let Some(hwnd) = get_main_hwnd(&app) {
+        win32_shell::set_dock_visible(hwnd, visible);
+    }
+}
+
+#[tauri::command]
+fn get_dock_environment(app: tauri::AppHandle) -> DockEnvironment {
+    let self_hwnd = get_main_hwnd(&app).unwrap_or(HWND(std::ptr::null_mut()));
+    DockEnvironment {
+        windows: win32_windows::list_open_windows(self_hwnd),
+        is_fullscreen: win32_windows::is_foreground_fullscreen(self_hwnd),
+        cursor_at_bottom: win32_shell::is_cursor_at_bottom_edge(self_hwnd),
+    }
+}
+
+#[tauri::command]
+fn activate_window(hwnd: isize) {
+    win32_windows::activate_or_minimize_window(hwnd);
+}
+
+#[tauri::command]
+fn close_window(hwnd: isize) {
+    win32_windows::close_window(hwnd);
+}
+
+#[tauri::command]
+fn launch_app(exe_path: String) {
+    win32_windows::launch_executable(&exe_path);
+}
+
+#[tauri::command]
+fn open_start_menu() {
+    win32_windows::toggle_start_menu();
+}
+
+#[tauri::command]
+fn get_system_status() -> win32_system::SystemStatus {
+    win32_system::get_system_status()
+}
+
+#[tauri::command]
+fn toggle_mute() {
+    win32_system::toggle_mute();
+}
+
+#[tauri::command]
+fn open_quick_settings() {
+    win32_system::open_quick_settings();
+}
+
+#[tauri::command]
+fn open_notifications() {
+    win32_system::open_notifications();
+}
+
+#[tauri::command]
+fn show_desktop() {
+    win32_system::show_desktop();
+}
+
+#[tauri::command]
+fn media_control(action: String) {
+    win32_system::media_action(&action);
+}
+
+#[tauri::command]
+fn get_backdrop_sample(app: tauri::AppHandle) -> Option<win32_shell::BackdropSample> {
+    let hwnd = get_main_hwnd(&app)?;
+    win32_shell::capture_dock_backdrop(hwnd)
+}
+
+#[tauri::command]
+fn set_exclude_from_capture(app: tauri::AppHandle, exclude: bool) {
+    if let Some(hwnd) = get_main_hwnd(&app) {
+        win32_shell::set_exclude_from_capture(hwnd, exclude);
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app = tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            set_native_taskbar_hidden,
+            get_native_taskbar_hidden,
+            configure_dock,
+            set_dock_visible,
+            get_dock_environment,
+            activate_window,
+            close_window,
+            launch_app,
+            open_start_menu,
+            get_system_status,
+            toggle_mute,
+            open_quick_settings,
+            open_notifications,
+            show_desktop,
+            media_control,
+            get_backdrop_sample,
+            set_exclude_from_capture
+        ])
+        .setup(|app| {
+            if let Some(hwnd) = get_main_hwnd(app.handle()) {
+                win32_shell::apply_toolwindow_style(hwnd);
+                win32_shell::set_native_taskbar_visible(false);
+                win32_shell::start_tray_guard();
+                #[cfg(debug_assertions)]
+                win32_shell::start_debug_capture_bridge(hwnd.0 as isize);
+                win32_shell::position_dock(hwnd, "floating", "bottom", 760, 62, 62, 10);
+            }
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Some(hwnd) = get_main_hwnd(app_handle) {
+                win32_shell::unregister_appbar(hwnd);
+            }
+            win32_shell::set_native_taskbar_visible(true);
+        }
+    });
+}

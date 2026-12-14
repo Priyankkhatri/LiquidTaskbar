@@ -43,6 +43,12 @@ interface DockEnvironment {
   cursorAtBottom: boolean;
 }
 
+interface MemoryMetrics {
+  memoryLoadPercent: number;
+  usedGb: number;
+  totalGb: number;
+}
+
 interface ContextMenuState {
   item: DockAppItem;
   x: number;
@@ -97,6 +103,7 @@ export default function App() {
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [isLightBackdrop, setIsLightBackdrop] = useState(false);
   const [runAtStartup, setRunAtStartup] = useState(false);
+  const [mem, setMem] = useState<MemoryMetrics | null>(null);
   const [spotX, setSpotX] = useState(50);
   const [now, setNow] = useState(() => new Date());
 
@@ -139,6 +146,11 @@ export default function App() {
       invoke<SystemStatus>("get_system_status")
         .then((s) => {
           if (active) setSys(s);
+        })
+        .catch(() => {});
+      invoke<MemoryMetrics>("get_memory_metrics")
+        .then((m) => {
+          if (active) setMem(m);
         })
         .catch(() => {});
     };
@@ -233,10 +245,18 @@ export default function App() {
     const itemStep = Math.max(38, Math.round(theme.dockHeight * 0.6) + 10);
     const appSpace = Math.max(1, apps.length) * itemStep;
     const mediaSpace = theme.showMediaControls ? 96 : 0;
+    const statsSpace = theme.showSystemStats ? 58 : 0;
     const traySpace = sys.hasBattery ? 305 : 245;
-    const base = appSpace + mediaSpace + traySpace + 92;
+    const base = appSpace + mediaSpace + statsSpace + traySpace + 92;
     return customizerOpen ? Math.max(base, 640) : base;
-  }, [apps.length, theme.dockHeight, theme.showMediaControls, sys.hasBattery, customizerOpen]);
+  }, [
+    apps.length,
+    theme.dockHeight,
+    theme.showMediaControls,
+    theme.showSystemStats,
+    sys.hasBattery,
+    customizerOpen,
+  ]);
 
   const windowHeight = customizerOpen
     ? theme.dockHeight + 430
@@ -540,6 +560,15 @@ export default function App() {
                 <Volume2 size={15} />
               )}
             </button>
+
+            {theme.showSystemStats && mem && (
+              <span
+                className="tray-battery-btn"
+                title={`RAM: ${mem.usedGb.toFixed(1)} / ${mem.totalGb.toFixed(1)} GB`}
+              >
+                {mem.memoryLoadPercent}% RAM
+              </span>
+            )}
 
             {sys.hasBattery && (
               <button

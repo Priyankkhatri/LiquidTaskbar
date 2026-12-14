@@ -96,8 +96,15 @@ export default function App() {
   const [customizerOpen, setCustomizerOpen] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
   const [isLightBackdrop, setIsLightBackdrop] = useState(false);
+  const [runAtStartup, setRunAtStartup] = useState(false);
   const [spotX, setSpotX] = useState(50);
   const [now, setNow] = useState(() => new Date());
+
+  useEffect(() => {
+    invoke<boolean>("get_run_at_startup")
+      .then(setRunAtStartup)
+      .catch(() => {});
+  }, []);
 
   const handleLumaFlip = useCallback((light: boolean) => {
     setIsLightBackdrop(light);
@@ -331,6 +338,12 @@ export default function App() {
         {customizerOpen && (
           <CustomizerPanel
             theme={theme}
+            runAtStartup={runAtStartup}
+            onToggleStartup={(enable) => {
+              invoke<boolean>("set_run_at_startup", { enable })
+                .then(setRunAtStartup)
+                .catch(() => {});
+            }}
             onChange={updateTheme}
             onClose={() => setCustomizerOpen(false)}
           />
@@ -515,7 +528,11 @@ export default function App() {
               type="button"
               className="tray-icon-btn"
               onClick={() => invoke("toggle_mute").catch(() => {})}
-              title={`Volume: ${sys.isMuted ? "Muted" : `${sys.volumePercent}%`} (Click to toggle)`}
+              onWheel={(e) => {
+                e.preventDefault();
+                invoke("adjust_volume", { delta: e.deltaY < 0 ? 1 : -1 }).catch(() => {});
+              }}
+              title={`Volume: ${sys.isMuted ? "Muted" : `${sys.volumePercent}%`} (Click to mute, scroll to adjust)`}
             >
               {sys.isMuted || sys.volumePercent === 0 ? (
                 <VolumeX size={15} />

@@ -9,7 +9,7 @@ body,
   overflow: hidden;
   user-select: none;
   font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
-  color: rgba(255, 255, 255, 0.94);
+  color: rgba(255, 255, 255, 0.97);
 }
 
 .dock-root {
@@ -218,6 +218,26 @@ body,
   transition: background 0.15s ease;
 }
 
+.liquid-dock:not(.is-light-backdrop) .dock-utility-btn,
+.liquid-dock:not(.is-light-backdrop) .tray-icon-btn,
+.liquid-dock:not(.is-light-backdrop) .tray-battery-btn,
+.liquid-dock:not(.is-light-backdrop) .dock-clock-btn {
+  color: rgba(255, 255, 255, 0.97);
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.55));
+}
+
+.liquid-dock:not(.is-light-backdrop) .clock-date {
+  opacity: 0.82;
+}
+
+.liquid-dock:not(.is-light-backdrop) .dock-divider {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.liquid-dock:not(.is-light-backdrop) .show-desktop-sliver {
+  opacity: 0.36;
+}
+
 .dock-utility-btn:hover,
 .tray-icon-btn:hover,
 .tray-battery-btn:hover,
@@ -225,7 +245,27 @@ body,
   background: rgba(255, 255, 255, 0.1);
 }
 
-.liquid-dock.is-light-backdrop .dock-utility-btn:hover,
+.liquid-dock.is-light-backdrop .liquid-dock:not(.is-light-backdrop) .dock-utility-btn,
+.liquid-dock:not(.is-light-backdrop) .tray-icon-btn,
+.liquid-dock:not(.is-light-backdrop) .tray-battery-btn,
+.liquid-dock:not(.is-light-backdrop) .dock-clock-btn {
+  color: rgba(255, 255, 255, 0.97);
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.55));
+}
+
+.liquid-dock:not(.is-light-backdrop) .clock-date {
+  opacity: 0.82;
+}
+
+.liquid-dock:not(.is-light-backdrop) .dock-divider {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.liquid-dock:not(.is-light-backdrop) .show-desktop-sliver {
+  opacity: 0.36;
+}
+
+.dock-utility-btn:hover,
 .liquid-dock.is-light-backdrop .tray-icon-btn:hover,
 .liquid-dock.is-light-backdrop .tray-battery-btn:hover,
 .liquid-dock.is-light-backdrop .dock-clock-btn:hover {

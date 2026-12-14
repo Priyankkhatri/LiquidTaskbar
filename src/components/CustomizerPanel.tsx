@@ -2,6 +2,7 @@ import { useState } from "react";
 import { motion } from "framer-motion";
 import { Check, Copy, RotateCcw, X } from "lucide-react";
 import { BlurMode, DEFAULT_THEME, DockEdge, DockMode, GlassRendererMode, THEME_PRESETS, ThemeConfig } from "../types";
+import { markUserBlurChoice } from "../utils/themeMigration";
 
 interface Props {
   theme: ThemeConfig;
@@ -202,7 +203,10 @@ export function CustomizerPanel({
           <span>Blur Mode</span>
           <select
             value={theme.blurMode}
-            onChange={(e) => onChange({ blurMode: e.target.value as BlurMode })}
+            onChange={(e) => {
+              markUserBlurChoice();
+              onChange({ blurMode: e.target.value as BlurMode });
+            }}
           >
             <option value="none">None (Sharp)</option>
             <option value="acrylic">Acrylic (Light Diffusion)</option>

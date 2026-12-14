@@ -15,6 +15,7 @@ interface Props {
   glassOpacity: number;
   borderRadius: number;
   onLumaFlip: (isLightBackdrop: boolean) => void;
+  onSampleTiming?: (captureUs: number) => void;
 }
 
 export function LiquidBackdropCanvas({
@@ -23,6 +24,7 @@ export function LiquidBackdropCanvas({
   glassOpacity,
   borderRadius,
   onLumaFlip,
+  onSampleTiming,
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
@@ -40,6 +42,7 @@ export function LiquidBackdropCanvas({
       invoke<BackdropSample | null>("get_backdrop_sample")
         .then((sample) => {
           if (!mounted || !sample || !canvasRef.current || !offscreenRef.current) return;
+          onSampleTiming?.(sample.captureUs);
 
           if (!isLightRef.current && sample.avgLuma > 0.62) {
             isLightRef.current = true;
@@ -114,7 +117,7 @@ export function LiquidBackdropCanvas({
       mounted = false;
       clearInterval(id);
     };
-  }, [active, refractionStrength, onLumaFlip]);
+  }, [active, refractionStrength, onLumaFlip, onSampleTiming]);
 
   return (
     <canvas

@@ -470,6 +470,15 @@ pub fn close_window(hwnd_val: isize) {
     }
 }
 
+pub fn minimize_window(hwnd_val: isize) {
+    unsafe {
+        let hwnd = HWND(hwnd_val as *mut c_void);
+        if !hwnd.0.is_null() {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
+    }
+}
+
 pub fn is_foreground_fullscreen(self_hwnd: HWND) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -534,5 +543,10 @@ mod tests {
         let rgba = [255u8, 0, 128, 255, 0, 255, 64, 255, 10, 20, 30, 255, 40, 50, 60, 255];
         let url = encode_rgba_png_data_url(2, 2, &rgba);
         assert!(url.starts_with("data:image/png;base64,iVBORw0KGgo"));
+    }
+
+    #[test]
+    fn launch_empty_path_is_noop() {
+        launch_executable("");
     }
 }

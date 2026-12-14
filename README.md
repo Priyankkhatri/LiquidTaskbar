@@ -13,15 +13,19 @@ A custom Windows 11 **Liquid Glass** taskbar replacement built with **Tauri v2**
   - **Fullscreen Auto-Hide** (`is_foreground_fullscreen`) and **Auto-Hide Dock** with 4px bottom-edge peek.
 - **Window Management & Tray:**
   - Stable window ordering (`WINDOW_ORDER`), `DrawIconEx` icon extraction, UWP `ApplicationFrameWindow` filtering.
-  - Right-click context menu to **Pin/Unpin** or **Close Window**.
-  - Compact media controls (`Prev / Play-Pause / Next`), Wi-Fi, Volume/Mute, Battery %, stacked Time/Date, Notifications (`Win+N`), Quick Settings (`Win+A`), and Show Desktop (`Win+D`).
+  - Right-click context menu to **Pin/Unpin** or **Close Window** (middle-click also triggers quick action).
+  - Compact media controls (`Prev / Play-Pause / Next`), Wi-Fi, Volume (click to mute, **scroll wheel to adjust**), Battery %, stacked Time/Date, Notifications (`Win+N`), Quick Settings (`Win+A`), and Show Desktop (`Win+D`).
+  - **Start with Windows** registry toggle (`HKCU\...\Run`) and **Reset Defaults** in Liquid Glass Studio.
 - **OBS / Screen Recording Friendly:** Visible to OBS Studio and screen capture by default (`WDA_NONE`), with an optional **Hide from Capture** (`WDA_EXCLUDEFROMCAPTURE`) toggle in **Liquid Glass Studio**.
 
-## Development
+## Development & Release Build
 
 ```powershell
 # Launch dev mode (uses D:\DevTools Rust GNU + MinGW toolchain)
 .\start-dev.ps1
+
+# Build standalone release executable
+.\build-release.ps1
 ```
 
 Or manually:

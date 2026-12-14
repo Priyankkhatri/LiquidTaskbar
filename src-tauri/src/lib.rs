@@ -33,6 +33,11 @@ fn get_native_taskbar_hidden() -> bool {
 }
 
 #[tauri::command]
+fn get_watchdog_status() -> win32_shell::WatchdogStatus {
+    win32_shell::get_watchdog_status()
+}
+
+#[tauri::command]
 fn configure_dock(
     app: tauri::AppHandle,
     mode: String,
@@ -211,6 +216,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             set_native_taskbar_hidden,
             get_native_taskbar_hidden,
+            get_watchdog_status,
             configure_dock,
             set_dock_visible,
             get_dock_environment,
@@ -242,7 +248,13 @@ pub fn run() {
             if let Some(hwnd) = get_main_hwnd(app.handle()) {
                 win32_shell::install_taskbar_recovery_hooks(hwnd);
                 win32_shell::apply_toolwindow_style(hwnd);
-                win32_shell::set_native_taskbar_visible(false);
+                if !win32_shell::set_native_taskbar_visible(false) {
+                    let st = win32_shell::get_watchdog_status();
+                    eprintln!(
+                        "[LiquidTaskbar] Running in safe mode (native taskbar kept visible): {:?}",
+                        st.last_error
+                    );
+                }
                 win32_shell::start_tray_guard();
                 // Edge-triggered wake for hidden WebView2: Chromium throttles JS setInterval
                 // after ShowWindow(SW_HIDE) during fullscreen or auto-hide, so push an explicit

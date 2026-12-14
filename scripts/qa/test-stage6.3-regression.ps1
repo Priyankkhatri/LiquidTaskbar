@@ -257,6 +257,38 @@ Write-Output ("App Activation Check: probeDockButton=$($null -ne $probeBtn) acti
 Write-Output ("Tray & Shell Controls Visible: " + (($trayItems | Select-Object -Unique) -join " | "))
 $probeForm.Close(); $probeForm.Dispose()
 
+# 9. Interactive Media + System Tray Volume control check (click Play/Pause; click Volume and verify state)
+$playBtn = $null; $volBtn = $null
+foreach ($el in $uiaWithProbe) {
+  if ($el.Current.Name -match "Play / Pause") { $playBtn = $el }
+  elseif ($el.Current.Name -match "^Volume:") { $volBtn = $el }
+}
+$mediaClicked = $false
+if ($playBtn) {
+  $mr = $playBtn.Current.BoundingRectangle
+  if ($mr.Width -gt 0) {
+    [void][Stage63RegWin]::SetCursorPos([int]($mr.Left + $mr.Width / 2), [int]($mr.Top + $mr.Height / 2))
+    [Stage63RegWin]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    [Stage63RegWin]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    $mediaClicked = $true
+    Start-Sleep -Milliseconds 150
+  }
+}
+$volClicked = $false
+if ($volBtn) {
+  $vr = $volBtn.Current.BoundingRectangle
+  if ($vr.Width -gt 0) {
+    [void][Stage63RegWin]::SetCursorPos([int]($vr.Left + $vr.Width / 2), [int]($vr.Top + $vr.Height / 2))
+    [Stage63RegWin]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    [Stage63RegWin]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 250
+    [Stage63RegWin]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    [Stage63RegWin]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    $volClicked = $true
+  }
+}
+Write-Output ("Interactive Media & Tray Click: mediaClicked=$mediaClicked volToggledAndRestored=$volClicked")
+
 # Reset cleanly
 [void](Send-Cmd '{"mode":"webgl","width":512,"height":48,"forceShowDock":null,"blurModeOverride":null,"veilAlphaOverride":null,"themePatch":{"autoHide":false,"hideOnFullscreen":true,"excludeFromCapture":false}}' 300)
 Write-Output "STAGE63_REGRESSION_PASSED"

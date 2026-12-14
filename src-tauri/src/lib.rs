@@ -148,6 +148,16 @@ fn set_run_at_startup(enable: bool) -> bool {
     win32_system::set_run_at_startup(enable)
 }
 
+#[tauri::command]
+fn get_monitors_info() -> Vec<win32_shell::MonitorSummary> {
+    win32_shell::list_monitors()
+}
+
+#[tauri::command]
+fn get_memory_metrics() -> win32_system::MemoryMetrics {
+    win32_system::get_memory_metrics()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -171,7 +181,9 @@ pub fn run() {
             set_exclude_from_capture,
             adjust_volume,
             get_run_at_startup,
-            set_run_at_startup
+            set_run_at_startup,
+            get_monitors_info,
+            get_memory_metrics
         ])
         .setup(|app| {
             if let Some(hwnd) = get_main_hwnd(app.handle()) {

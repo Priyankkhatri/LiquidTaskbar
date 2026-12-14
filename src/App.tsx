@@ -15,6 +15,7 @@ import { usePersistentState } from "./hooks/usePersistentState";
 import { useSystemClock } from "./hooks/useSystemClock";
 import { BlurMode, DEFAULT_THEME, DockAppItem, GlassRendererMode, PinnedApp, ThemeConfig } from "./types";
 import { hexToRgb } from "./utils/color";
+import { migrateStoredTheme } from "./utils/themeMigration";
 
 const STORAGE_KEY = "liquid_taskbar_theme_v7";
 const PINNED_KEY = "liquid_taskbar_pinned_v1";
@@ -31,7 +32,11 @@ interface ContextMenuState {
 }
 
 export default function App() {
-  const [theme, setTheme] = usePersistentState<ThemeConfig>(STORAGE_KEY, DEFAULT_THEME);
+  const [theme, setTheme] = usePersistentState<ThemeConfig>(
+    STORAGE_KEY,
+    DEFAULT_THEME,
+    migrateStoredTheme,
+  );
   const [pinnedApps, setPinnedApps] = usePersistentState<PinnedApp[]>(PINNED_KEY, []);
 
   const [openWindows, setOpenWindows] = useState<DockAppItem[]>([]);
@@ -484,6 +489,7 @@ export default function App() {
             blurModeOverride={import.meta.env.DEV ? qaBlurOverride : null}
             contextLostHidden={webglContextLost}
             forceInitFailure={import.meta.env.DEV ? qaForceInitFail : false}
+            isLightBackdrop={isLightBackdrop}
             onLumaFlip={handleLumaFlip}
             onSampleTiming={customizerOpen || import.meta.env.DEV ? setCaptureUs : undefined}
             onRenderStats={import.meta.env.DEV ? handleRenderStats : undefined}
@@ -498,6 +504,7 @@ export default function App() {
             refractionStrength={theme.refractionStrength}
             glassOpacity={theme.glassOpacity}
             borderRadius={theme.dockMode === "appbar" ? 0 : theme.cornerRadius}
+            isLightBackdrop={isLightBackdrop}
             onLumaFlip={handleLumaFlip}
             onSampleTiming={customizerOpen ? setCaptureUs : undefined}
           />

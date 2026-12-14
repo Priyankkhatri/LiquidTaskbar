@@ -52,7 +52,7 @@ export interface PinnedApp {
 export const THEME_PRESETS: Record<string, Partial<ThemeConfig>> = {
   "Clear Glass": {
     presetName: "Clear Glass",
-    blurMode: "none",
+    blurMode: "acrylic",
     glassOpacity: 0.02,
     tintColor: "#ffffff",
     accentColor: "#ffffff",
@@ -110,7 +110,7 @@ export const DEFAULT_THEME: ThemeConfig = {
   presetName: "Clear Glass",
   dockMode: "floating",
   dockEdge: "bottom",
-  blurMode: "none",
+  blurMode: "acrylic",
   hideNativeTaskbar: true,
   hideOnFullscreen: true,
   autoHide: false,

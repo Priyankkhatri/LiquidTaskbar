@@ -239,6 +239,7 @@ pub fn run() {
         ])
         .setup(|app| {
             if let Some(hwnd) = get_main_hwnd(app.handle()) {
+                win32_shell::install_taskbar_recovery_hooks(hwnd);
                 win32_shell::apply_toolwindow_style(hwnd);
                 win32_shell::set_native_taskbar_visible(false);
                 win32_shell::start_tray_guard();
@@ -251,12 +252,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
-    app.run(|app_handle, event| {
+    let _restore_guard = win32_shell::TaskbarRestoreGuard;
+    app.run(|_app_handle, event| {
         if let RunEvent::Exit = event {
-            if let Some(hwnd) = get_main_hwnd(app_handle) {
-                win32_shell::unregister_appbar(hwnd);
-            }
-            win32_shell::set_native_taskbar_visible(true);
+            win32_shell::restore_shell_on_termination();
         }
     });
 }

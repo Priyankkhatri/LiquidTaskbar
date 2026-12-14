@@ -140,6 +140,15 @@ export function CustomizerPanel({
           />
         </label>
 
+        <label className="control-toggle">
+          <span>24-Hour Clock</span>
+          <input
+            type="checkbox"
+            checked={theme.use24HourClock}
+            onChange={(e) => onChange({ use24HourClock: e.target.checked })}
+          />
+        </label>
+
         <div className="control-row">
           <span>Dock Mode</span>
           <select

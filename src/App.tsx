@@ -1,43 +1,21 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AnimatePresence, motion, useMotionValue } from "framer-motion";
-import {
-  BatteryCharging,
-  BatteryFull,
-  BatteryMedium,
-  Bell,
-  Layers,
-  LayoutGrid,
-  Minus,
-  Pin,
-  PinOff,
-  Play,
-  SkipBack,
-  SkipForward,
-  SlidersHorizontal,
-  Volume2,
-  VolumeX,
-  Wifi,
-  WifiOff,
-  XCircle,
-} from "lucide-react";
+import { Bell, Layers, LayoutGrid, SlidersHorizontal } from "lucide-react";
 import { CustomizerPanel } from "./components/CustomizerPanel";
+import { DockContextMenu } from "./components/DockContextMenu";
 import { DockItem } from "./components/DockItem";
 import { LiquidBackdropCanvas } from "./components/LiquidBackdropCanvas";
 import { LiquidGlassFilter } from "./components/LiquidGlassFilter";
+import { MediaControls } from "./components/MediaControls";
+import { MemoryMetrics, SystemStatus, SystemTrayCluster } from "./components/SystemTrayCluster";
+import { usePersistentState } from "./hooks/usePersistentState";
+import { useSystemClock } from "./hooks/useSystemClock";
 import { DEFAULT_THEME, DockAppItem, PinnedApp, ThemeConfig } from "./types";
+import { hexToRgb } from "./utils/color";
 
 const STORAGE_KEY = "liquid_taskbar_theme_v6";
 const PINNED_KEY = "liquid_taskbar_pinned_v1";
-
-interface SystemStatus {
-  batteryPercent: number;
-  isCharging: boolean;
-  hasBattery: boolean;
-  volumePercent: number;
-  isMuted: boolean;
-  wifiConnected: boolean;
-}
 
 interface DockEnvironment {
   windows: DockAppItem[];
@@ -45,49 +23,14 @@ interface DockEnvironment {
   cursorAtBottom: boolean;
 }
 
-interface MemoryMetrics {
-  memoryLoadPercent: number;
-  usedGb: number;
-  totalGb: number;
-}
-
 interface ContextMenuState {
   item: DockAppItem;
   x: number;
 }
 
-function hexToRgb(hex: string): string {
-  const clean = hex.replace("#", "");
-  const full =
-    clean.length === 3
-      ? clean
-          .split("")
-          .map((c) => c + c)
-          .join("")
-      : clean;
-  const num = parseInt(full, 16);
-  if (Number.isNaN(num)) return "20, 25, 38";
-  return `${(num >> 16) & 255}, ${(num >> 8) & 255}, ${num & 255}`;
-}
-
 export default function App() {
-  const [theme, setTheme] = useState<ThemeConfig>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      return saved ? { ...DEFAULT_THEME, ...JSON.parse(saved) } : DEFAULT_THEME;
-    } catch {
-      return DEFAULT_THEME;
-    }
-  });
-
-  const [pinnedApps, setPinnedApps] = useState<PinnedApp[]>(() => {
-    try {
-      const saved = localStorage.getItem(PINNED_KEY);
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [theme, setTheme] = usePersistentState<ThemeConfig>(STORAGE_KEY, DEFAULT_THEME);
+  const [pinnedApps, setPinnedApps] = usePersistentState<PinnedApp[]>(PINNED_KEY, []);
 
   const [openWindows, setOpenWindows] = useState<DockAppItem[]>([]);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -107,23 +50,16 @@ export default function App() {
   const [runAtStartup, setRunAtStartup] = useState(false);
   const [mem, setMem] = useState<MemoryMetrics | null>(null);
   const [spotX, setSpotX] = useState(50);
-  const [now, setNow] = useState(() => new Date());
 
-  useEffect(() => {
-    invoke<boolean>("get_run_at_startup")
-      .then(setRunAtStartup)
-      .catch(() => {});
-  }, []);
+  const mouseX = useMotionValue(Infinity);
+  const { timeText, dateText } = useSystemClock(theme.use24HourClock);
 
   const handleLumaFlip = useCallback((light: boolean) => {
     setIsLightBackdrop(light);
   }, []);
 
-  const mouseX = useMotionValue(Infinity);
-
   useEffect(() => {
-    const timer = setInterval(() => setNow(new Date()), 1000);
-    return () => clearInterval(timer);
+    invoke<boolean>("get_run_at_startup").then(setRunAtStartup).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -177,23 +113,6 @@ export default function App() {
     };
   }, []);
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(theme));
-    } catch {
-      // ignore
-    }
-  }, [theme]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(PINNED_KEY, JSON.stringify(pinnedApps));
-    } catch {
-      // ignore
-    }
-  }, [pinnedApps]);
-
-  // Smart visibility: hide during fullscreen or idle auto-hide, peek on bottom edge
   const shouldShowDock = useMemo(() => {
     if (customizerOpen || ctxMenu) return true;
     if (theme.hideOnFullscreen && isFullscreen) {
@@ -224,7 +143,6 @@ export default function App() {
     return () => clearTimeout(t);
   }, [shouldShowDock]);
 
-  // Merge pinned apps + open windows cleanly
   const apps = useMemo<DockAppItem[]>(() => {
     const pinnedSet = new Set(pinnedApps.map((p) => p.processName.toLowerCase()));
     const result: DockAppItem[] = [];
@@ -343,24 +261,6 @@ export default function App() {
   };
 
   const tintRgb = hexToRgb(theme.tintColor);
-  const timeText = now.toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: !theme.use24HourClock,
-  });
-  const dateText = now
-    .toLocaleDateString("en-GB", {
-      day: "2-digit",
-      month: "2-digit",
-      year: "numeric",
-    })
-    .replace(/\//g, "-");
-
-  const BatteryIcon = sys.isCharging
-    ? BatteryCharging
-    : sys.batteryPercent > 60
-      ? BatteryFull
-      : BatteryMedium;
 
   return (
     <div
@@ -387,49 +287,13 @@ export default function App() {
 
       <AnimatePresence>
         {ctxMenu && (
-          <motion.div
-            className="dock-context-menu"
-            style={{
-              left: Math.max(12, Math.min(ctxMenu.x - 75, dockWidth - 170)),
-              bottom: theme.dockHeight + 10,
-            }}
-            initial={{ opacity: 0, y: 8, scale: 0.94 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 6, scale: 0.94 }}
-            transition={{ type: "spring", stiffness: 500, damping: 30 }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="ctx-title">{ctxMenu.item.processName}</div>
-            <button type="button" onClick={() => togglePin(ctxMenu.item)}>
-              {ctxMenu.item.isPinned ? <PinOff size={13} /> : <Pin size={13} />}
-              <span>{ctxMenu.item.isPinned ? "Unpin from Dock" : "Pin to Dock"}</span>
-            </button>
-            {ctxMenu.item.hwnd && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    invoke("minimize_window", { hwnd: ctxMenu.item.hwnd }).catch(() => {});
-                    setCtxMenu(null);
-                  }}
-                >
-                  <Minus size={13} />
-                  <span>Minimize Window</span>
-                </button>
-                <button
-                  type="button"
-                  className="danger"
-                  onClick={() => {
-                    invoke("close_window", { hwnd: ctxMenu.item.hwnd }).catch(() => {});
-                    setCtxMenu(null);
-                  }}
-                >
-                  <XCircle size={13} />
-                  <span>Close Window</span>
-                </button>
-              </>
-            )}
-          </motion.div>
+          <DockContextMenu
+            item={ctxMenu.item}
+            left={Math.max(12, Math.min(ctxMenu.x - 75, dockWidth - 170))}
+            bottom={theme.dockHeight + 10}
+            onTogglePin={togglePin}
+            onClose={() => setCtxMenu(null)}
+          />
         )}
       </AnimatePresence>
 
@@ -536,9 +400,7 @@ export default function App() {
                 mouseX={mouseX}
                 theme={theme}
                 onClick={handleAppClick}
-                onContextMenu={(e, it) =>
-                  setCtxMenu({ item: it, x: e.clientX })
-                }
+                onContextMenu={(e, it) => setCtxMenu({ item: it, x: e.clientX })}
               />
             ))}
           </AnimatePresence>
@@ -546,94 +408,10 @@ export default function App() {
 
         <div className="dock-divider" />
 
-        {theme.showMediaControls && (
-          <>
-            <div className="tray-cluster media-cluster">
-              <button
-                type="button"
-                className="tray-icon-btn"
-                onClick={() => invoke("media_control", { action: "prev" }).catch(() => {})}
-                title="Previous Track"
-              >
-                <SkipBack size={13} />
-              </button>
-              <button
-                type="button"
-                className="tray-icon-btn"
-                onClick={() => invoke("media_control", { action: "play_pause" }).catch(() => {})}
-                title="Play / Pause"
-              >
-                <Play size={13} />
-              </button>
-              <button
-                type="button"
-                className="tray-icon-btn"
-                onClick={() => invoke("media_control", { action: "next" }).catch(() => {})}
-                title="Next Track"
-              >
-                <SkipForward size={13} />
-              </button>
-            </div>
-          </>
-        )}
+        {theme.showMediaControls && <MediaControls />}
 
         <div className="dock-right">
-          <div className="tray-cluster">
-            <button
-              type="button"
-              className="tray-icon-btn"
-              onClick={() => invoke("open_quick_settings").catch(() => {})}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                invoke("open_ms_settings", { page: "network-wifi" }).catch(() => {});
-              }}
-              title={sys.wifiConnected ? "Click: Quick Settings | Right-click: Wi-Fi Settings" : "Disconnected"}
-            >
-              {sys.wifiConnected ? <Wifi size={15} /> : <WifiOff size={15} />}
-            </button>
-
-            <button
-              type="button"
-              className="tray-icon-btn"
-              onClick={() => invoke("toggle_mute").catch(() => {})}
-              onWheel={(e) => {
-                e.preventDefault();
-                invoke("adjust_volume", { delta: e.deltaY < 0 ? 1 : -1 }).catch(() => {});
-              }}
-              title={`Volume: ${sys.isMuted ? "Muted" : `${sys.volumePercent}%`} (Click to mute, scroll to adjust)`}
-            >
-              {sys.isMuted || sys.volumePercent === 0 ? (
-                <VolumeX size={15} />
-              ) : (
-                <Volume2 size={15} />
-              )}
-            </button>
-
-            {theme.showSystemStats && mem && (
-              <span
-                className="tray-battery-btn"
-                title={`RAM: ${mem.usedGb.toFixed(1)} / ${mem.totalGb.toFixed(1)} GB`}
-              >
-                {mem.memoryLoadPercent}% RAM
-              </span>
-            )}
-
-            {sys.hasBattery && (
-              <button
-                type="button"
-                className="tray-battery-btn"
-                onClick={() => invoke("open_quick_settings").catch(() => {})}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  invoke("open_ms_settings", { page: "powersleep" }).catch(() => {});
-                }}
-                title={`Battery: ${sys.batteryPercent}%${sys.isCharging ? " (Charging)" : ""} | Right-click: Power Settings`}
-              >
-                <BatteryIcon size={15} className={sys.isCharging ? "battery-charging" : ""} />
-                <span>{sys.batteryPercent}%</span>
-              </button>
-            )}
-          </div>
+          <SystemTrayCluster sys={sys} mem={mem} showSystemStats={theme.showSystemStats} />
 
           <button
             type="button"

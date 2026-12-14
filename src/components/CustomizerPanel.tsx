@@ -6,6 +6,7 @@ import { DEFAULT_THEME, DockEdge, DockMode, THEME_PRESETS, ThemeConfig } from ".
 interface Props {
   theme: ThemeConfig;
   runAtStartup: boolean;
+  captureUs: number | null;
   onToggleStartup: (enable: boolean) => void;
   onChange: (patch: Partial<ThemeConfig>) => void;
   onClose: () => void;
@@ -14,6 +15,7 @@ interface Props {
 export function CustomizerPanel({
   theme,
   runAtStartup,
+  captureUs,
   onToggleStartup,
   onChange,
   onClose,
@@ -38,7 +40,10 @@ export function CustomizerPanel({
       <div className="customizer-header">
         <div>
           <div className="customizer-title">Liquid Glass Studio</div>
-          <div className="customizer-sub">Live theme, Win32 shell & spring physics</div>
+          <div className="customizer-sub">
+            Live theme, Win32 shell & spring physics
+            {captureUs !== null ? ` • Backdrop ${captureUs}µs` : ""}
+          </div>
         </div>
         <div style={{ display: "flex", gap: 6 }}>
           <button

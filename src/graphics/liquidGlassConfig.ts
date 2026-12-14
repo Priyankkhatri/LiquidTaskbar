@@ -65,7 +65,7 @@ export const DOCK_GLASS_DEFAULTS: LiquidGlassShaderConfig = {
   bevelMode: 0,
   centerPull: 0.4,
   edgeSharpness: 0.45,
-  veilColor: [0.04, 0.05, 0.07],
+  veilColor: [0.02, 0.03, 0.05],
   veilAlpha: 0.16,
 };
 
@@ -107,11 +107,11 @@ export function buildDockShaderConfig(
     chromAberration: DOCK_GLASS_DEFAULTS.chromAberration * Math.max(0.4, refractScale),
     blurAmount: blurProfile.blurAmount,
     blurIterations: blurProfile.blurIterations,
-    veilColor: isLightBackdrop ? [0.95, 0.97, 0.99] : [0.04, 0.05, 0.07],
+    veilColor: isLightBackdrop ? [0.95, 0.97, 0.99] : [0.02, 0.03, 0.05],
     veilAlpha,
-    edgeHighlight: isLightBackdrop ? 0.09 : 0.08,
-    fresnel: isLightBackdrop ? 0.55 : 0.7,
-    specular: isLightBackdrop ? 0.11 : 0.14,
-    brightness: isLightBackdrop ? 0.02 : -0.02,
+    edgeHighlight: isLightBackdrop ? 0.09 : 0.11,
+    fresnel: isLightBackdrop ? 0.55 : 0.78,
+    specular: isLightBackdrop ? 0.11 : 0.15,
+    brightness: isLightBackdrop ? 0.02 : -0.01,
   };
 }

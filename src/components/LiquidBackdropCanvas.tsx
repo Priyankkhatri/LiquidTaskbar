@@ -77,35 +77,65 @@ export function LiquidBackdropCanvas({
           const ctx = canvas.getContext("2d");
           if (!ctx) return;
 
-          // 1. Real desktop color transmission (slightly zoomed core for lens thickness)
           ctx.save();
           ctx.clearRect(0, 0, cw, ch);
-          ctx.globalAlpha = 0.86;
-          ctx.filter = "blur(11px) saturate(145%)";
-          ctx.drawImage(off, -14, -5, cw + 28, ch + 10);
 
-          // 2. Optical meniscus edge lensing (top & bottom curved rims refract sharper, condensed edge pixels)
+          // 1. Opaque blurred core suppresses sharp unblurred background text while transmitting color
+          ctx.globalAlpha = 1.0;
+          ctx.fillStyle = isLightRef.current ? "rgba(244, 247, 251, 0.92)" : "rgba(10, 13, 18, 0.92)";
+          ctx.fillRect(0, 0, cw, ch);
+          ctx.filter = "blur(18px) saturate(142%)";
+          ctx.drawImage(off, -24, -8, cw + 48, ch + 16);
+
+          // 2. Spatially varying meniscus refraction along curved perimeter
           if (refractionStrength > 0) {
-            const band = 7;
-            const edgeSlice = Math.max(4, Math.round(sample.height * 0.25));
-            ctx.filter = "blur(3.5px) saturate(165%) brightness(1.08)";
-            ctx.globalAlpha = Math.min(0.62, 0.24 + refractionStrength * 0.038);
+            const strengthNorm = Math.min(1, refractionStrength / 10);
+            const bands = [
+              { h: 10, padX: 16, blur: 6.5, alpha: 0.24 * strengthNorm, bright: 1.03 },
+              { h: 6, padX: 28, blur: 3.5, alpha: 0.34 * strengthNorm, bright: 1.07 },
+              { h: 3, padX: 40, blur: 2.0, alpha: 0.44 * strengthNorm, bright: 1.11 },
+            ];
 
-            // Top meniscus: slightly magnified horizontally
-            ctx.drawImage(off, 0, 0, sample.width, edgeSlice, -22, 0, cw + 44, band);
-            // Bottom meniscus: slightly magnified horizontally
+            for (const b of bands) {
+              const srcSlice = Math.max(3, Math.round((b.h / ch) * sample.height));
+              ctx.filter = `blur(${b.blur}px) saturate(155%) brightness(${b.bright})`;
+              ctx.globalAlpha = b.alpha;
+
+              // Top curved meniscus
+              ctx.drawImage(off, 0, 0, sample.width, srcSlice, -b.padX, 0, cw + b.padX * 2, b.h);
+              // Bottom curved meniscus
+              ctx.drawImage(
+                off,
+                0,
+                Math.max(0, sample.height - srcSlice),
+                sample.width,
+                srcSlice,
+                -b.padX,
+                ch - b.h,
+                cw + b.padX * 2,
+                b.h
+              );
+            }
+
+            // Left & right pill end-cap lensing
+            const capW = Math.min(28, Math.round(borderRadius * 0.9));
+            const srcCapW = Math.max(6, Math.round((capW / cw) * sample.width));
+            ctx.filter = "blur(4px) saturate(155%) brightness(1.06)";
+            ctx.globalAlpha = 0.32 * strengthNorm;
+            ctx.drawImage(off, 0, 0, srcCapW, sample.height, 0, -4, capW, ch + 8);
             ctx.drawImage(
               off,
+              Math.max(0, sample.width - srcCapW),
               0,
-              Math.max(0, sample.height - edgeSlice),
-              sample.width,
-              edgeSlice,
-              -22,
-              ch - band,
-              cw + 44,
-              band
+              srcCapW,
+              sample.height,
+              cw - capW,
+              -4,
+              capW,
+              ch + 8
             );
           }
+
           ctx.restore();
         })
         .catch(() => {});
@@ -117,7 +147,7 @@ export function LiquidBackdropCanvas({
       mounted = false;
       clearInterval(id);
     };
-  }, [active, refractionStrength, onLumaFlip, onSampleTiming]);
+  }, [active, refractionStrength, borderRadius, onLumaFlip, onSampleTiming]);
 
   return (
     <canvas
@@ -125,7 +155,7 @@ export function LiquidBackdropCanvas({
       className="liquid-backdrop-canvas"
       style={{
         borderRadius,
-        opacity: Math.max(0.55, 1 - glassOpacity * 0.45),
+        opacity: Math.max(0.85, 1 - glassOpacity * 0.25),
       }}
     />
   );

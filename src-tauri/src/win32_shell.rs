@@ -300,10 +300,12 @@ pub struct BackdropSample {
     pub width: u32,
     pub height: u32,
     pub avg_luma: f32,
+    pub capture_us: u64,
     pub rgba_base64: String,
 }
 
 pub fn capture_dock_backdrop(hwnd: HWND) -> Option<BackdropSample> {
+    let t0 = std::time::Instant::now();
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
             return None;
@@ -318,8 +320,8 @@ pub fn capture_dock_backdrop(hwnd: HWND) -> Option<BackdropSample> {
             return None;
         }
 
-        let dst_w: i32 = 96;
-        let dst_h: i32 = 12;
+        let dst_w: i32 = 256;
+        let dst_h: i32 = 24;
 
         let screen_dc = GetDC(None);
         if screen_dc.0.is_null() {
@@ -415,6 +417,7 @@ pub fn capture_dock_backdrop(hwnd: HWND) -> Option<BackdropSample> {
             width: dst_w as u32,
             height: dst_h as u32,
             avg_luma: (luma_sum / px_count) as f32,
+            capture_us: t0.elapsed().as_micros() as u64,
             rgba_base64: b64,
         })
     }

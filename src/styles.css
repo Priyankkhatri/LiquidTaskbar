@@ -38,26 +38,24 @@ body,
   padding: 0 12px;
   box-sizing: border-box;
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.18);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   background-image: linear-gradient(
     180deg,
-    rgba(255, 255, 255, 0.1) 0%,
-    rgba(255, 255, 255, 0.02) 45%,
-    rgba(255, 255, 255, 0.05) 100%
+    rgba(255, 255, 255, 0.04) 0%,
+    rgba(255, 255, 255, 0.0) 50%,
+    rgba(255, 255, 255, 0.02) 100%
   );
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.36),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.08),
-    inset 0 0 16px rgba(255, 255, 255, 0.04);
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.06);
   transition: color 0.25s ease, border-color 0.25s ease;
 }
 
 .liquid-dock.is-light-backdrop {
   color: rgba(15, 23, 42, 0.9);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.65),
-    inset 0 -1px 0 rgba(15, 23, 42, 0.08),
-    inset 0 0 16px rgba(255, 255, 255, 0.14);
+    inset 0 1px 0 rgba(255, 255, 255, 0.55),
+    inset 0 -1px 0 rgba(15, 23, 42, 0.08);
 }
 
 .liquid-backdrop-canvas {
@@ -75,25 +73,24 @@ body,
   pointer-events: none;
   z-index: 1;
   background: radial-gradient(
-    ellipse 60% 48% at var(--spot-x, 50%) 0%,
-    rgba(255, 255, 255, 0.14),
+    ellipse 55% 42% at var(--spot-x, 50%) 0%,
+    rgba(255, 255, 255, 0.08),
     transparent 70%
   );
-  opacity: 0.7;
+  opacity: 0.65;
 }
 
 .liquid-gloss-arc {
   position: absolute;
-  left: 14px;
-  right: 14px;
+  left: 18px;
+  right: 18px;
   top: 1px;
-  height: 36%;
+  height: 22%;
   pointer-events: none;
   z-index: 1;
   background: linear-gradient(
     180deg,
-    rgba(255, 255, 255, 0.14) 0%,
-    rgba(255, 255, 255, 0.02) 70%,
+    rgba(255, 255, 255, 0.06) 0%,
     transparent 100%
   );
   border-radius: 999px 999px 45% 45%;
@@ -105,8 +102,8 @@ body,
   pointer-events: none;
   z-index: 1;
   background: radial-gradient(
-    180px circle at var(--spot-x, 50%) 18%,
-    rgba(255, 255, 255, 0.18),
+    160px circle at var(--spot-x, 50%) 16%,
+    rgba(255, 255, 255, 0.11),
     transparent 72%
   );
   mix-blend-mode: soft-light;

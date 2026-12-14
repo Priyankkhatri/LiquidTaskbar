@@ -5,6 +5,7 @@ interface BackdropSample {
   width: number;
   height: number;
   avgLuma: number;
+  captureUs: number;
   rgbaBase64: string;
 }
 
@@ -40,7 +41,6 @@ export function LiquidBackdropCanvas({
         .then((sample) => {
           if (!mounted || !sample || !canvasRef.current || !offscreenRef.current) return;
 
-          // Hysteresis prevents flicker on mid-tone wallpapers
           if (!isLightRef.current && sample.avgLuma > 0.62) {
             isLightRef.current = true;
             onLumaFlip(true);
@@ -74,26 +74,32 @@ export function LiquidBackdropCanvas({
           const ctx = canvas.getContext("2d");
           if (!ctx) return;
 
+          // 1. Real desktop color transmission (slightly zoomed core for lens thickness)
           ctx.save();
-          ctx.globalAlpha = 0.36;
-          ctx.filter = "blur(18px) saturate(135%)";
-          ctx.drawImage(off, -10, -6, cw + 20, ch + 12);
+          ctx.clearRect(0, 0, cw, ch);
+          ctx.globalAlpha = 0.86;
+          ctx.filter = "blur(11px) saturate(145%)";
+          ctx.drawImage(off, -14, -5, cw + 28, ch + 10);
 
-          // Subtle edge curvature lensing along top & bottom meniscus
+          // 2. Optical meniscus edge lensing (top & bottom curved rims refract sharper, condensed edge pixels)
           if (refractionStrength > 0) {
-            ctx.filter = "blur(8px) saturate(145%)";
-            ctx.globalAlpha = Math.min(0.32, refractionStrength * 0.028);
-            const band = 6;
-            ctx.drawImage(off, 0, 0, sample.width, 3, -6, 0, cw + 12, band);
+            const band = 7;
+            const edgeSlice = Math.max(4, Math.round(sample.height * 0.25));
+            ctx.filter = "blur(3.5px) saturate(165%) brightness(1.08)";
+            ctx.globalAlpha = Math.min(0.62, 0.24 + refractionStrength * 0.038);
+
+            // Top meniscus: slightly magnified horizontally
+            ctx.drawImage(off, 0, 0, sample.width, edgeSlice, -22, 0, cw + 44, band);
+            // Bottom meniscus: slightly magnified horizontally
             ctx.drawImage(
               off,
               0,
-              Math.max(0, sample.height - 3),
+              Math.max(0, sample.height - edgeSlice),
               sample.width,
-              3,
-              -6,
+              edgeSlice,
+              -22,
               ch - band,
-              cw + 12,
+              cw + 44,
               band
             );
           }
@@ -103,7 +109,7 @@ export function LiquidBackdropCanvas({
     };
 
     tick();
-    const id = setInterval(tick, 110);
+    const id = setInterval(tick, 90);
     return () => {
       mounted = false;
       clearInterval(id);
@@ -116,7 +122,7 @@ export function LiquidBackdropCanvas({
       className="liquid-backdrop-canvas"
       style={{
         borderRadius,
-        opacity: Math.max(0.35, 1 - glassOpacity * 0.65),
+        opacity: Math.max(0.55, 1 - glassOpacity * 0.45),
       }}
     />
   );

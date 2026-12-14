@@ -14,7 +14,7 @@ import { useSystemClock } from "./hooks/useSystemClock";
 import { DEFAULT_THEME, DockAppItem, PinnedApp, ThemeConfig } from "./types";
 import { hexToRgb } from "./utils/color";
 
-const STORAGE_KEY = "liquid_taskbar_theme_v6";
+const STORAGE_KEY = "liquid_taskbar_theme_v7";
 const PINNED_KEY = "liquid_taskbar_pinned_v1";
 
 interface DockEnvironment {

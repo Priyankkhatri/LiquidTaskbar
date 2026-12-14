@@ -142,9 +142,21 @@ fn media_control(action: String) {
 }
 
 #[tauri::command]
-fn get_backdrop_sample(app: tauri::AppHandle) -> Option<win32_shell::BackdropSample> {
+fn get_backdrop_sample(
+    app: tauri::AppHandle,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Option<win32_shell::BackdropSample> {
     let hwnd = get_main_hwnd(&app)?;
-    win32_shell::capture_dock_backdrop(hwnd)
+    match (width, height) {
+        (Some(w), Some(h)) => win32_shell::capture_dock_backdrop_sized(hwnd, w as i32, h as i32),
+        _ => win32_shell::capture_dock_backdrop(hwnd),
+    }
+}
+
+#[tauri::command]
+fn set_backdrop_resolution(width: u32, height: u32) {
+    win32_shell::set_backdrop_resolution(width, height);
 }
 
 #[tauri::command]
@@ -179,6 +191,19 @@ fn get_memory_metrics() -> win32_system::MemoryMetrics {
     win32_system::get_memory_metrics()
 }
 
+#[tauri::command]
+fn debug_write_qa_metrics(json: String) {
+    #[cfg(debug_assertions)]
+    {
+        let _ = std::fs::write(
+            r"D:\LiquidTaskbar\artifacts\hover-tests\.qa_metrics.json",
+            json,
+        );
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = json;
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -203,12 +228,14 @@ pub fn run() {
             show_desktop,
             media_control,
             get_backdrop_sample,
+            set_backdrop_resolution,
             set_exclude_from_capture,
             adjust_volume,
             get_run_at_startup,
             set_run_at_startup,
             get_monitors_info,
-            get_memory_metrics
+            get_memory_metrics,
+            debug_write_qa_metrics
         ])
         .setup(|app| {
             if let Some(hwnd) = get_main_hwnd(app.handle()) {
@@ -216,7 +243,7 @@ pub fn run() {
                 win32_shell::set_native_taskbar_visible(false);
                 win32_shell::start_tray_guard();
                 #[cfg(debug_assertions)]
-                win32_shell::start_debug_capture_bridge(hwnd.0 as isize);
+                win32_shell::start_debug_capture_bridge(hwnd.0 as isize, app.handle().clone());
                 win32_shell::position_dock(hwnd, "floating", "bottom", 760, 62, 62, 10);
             }
             Ok(())

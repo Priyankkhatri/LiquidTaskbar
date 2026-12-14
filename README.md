@@ -9,9 +9,10 @@ A custom Windows 11 **Liquid Glass** taskbar replacement built with **Tauri v2**
 - **Win32 Shell Integration:**
   - Hides `Shell_TrayWnd` and releases `WorkingArea` (`ABM_SETSTATE` + `SPI_SETWORKAREA`), restoring everything cleanly on exit.
   - Preserves `Shell_SecondaryTrayWnd` on secondary monitors.
-  - Supports both **Floating Pill** and **Docked AppBar** (`SHAppBarMessage`) modes.
+  - Supports both **Floating Pill** and **Docked AppBar** (`SHAppBarMessage`) modes on **Bottom** or **Top** edge.
   - **Fullscreen Auto-Hide** (`is_foreground_fullscreen`) and **Auto-Hide Dock** with 4px bottom-edge peek.
 - **Window Management & Tray:**
+  - Start Menu (`Win`), Windows Search (`Win+S`), and **Task View** (`Win+Tab`).
   - Stable window ordering (`WINDOW_ORDER`), `DrawIconEx` icon extraction, UWP `ApplicationFrameWindow` filtering.
   - Right-click context menu to **Pin/Unpin** or **Close Window** (middle-click also triggers quick action).
   - Compact media controls (`Prev / Play-Pause / Next`), Wi-Fi, Volume (click to mute, **scroll wheel to adjust**), Battery %, stacked Time/Date, Notifications (`Win+N`), Quick Settings (`Win+A`), and Show Desktop (`Win+D`).

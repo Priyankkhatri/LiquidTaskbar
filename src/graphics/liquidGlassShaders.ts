@@ -147,7 +147,7 @@ void main() {
 
 	float maxD = min(half_.x, half_.y);
 	float inside = -sdf;
-	float edge = smoothstep(maxD * 0.42, 0.0, inside);
+	float edge = 1.0 - smoothstep(0.0, max(maxD * 0.42, 0.001), inside);
 
 	// Surface normal via bevel height field
 	float zR = max(u_zRadius, 1.0);
@@ -248,7 +248,7 @@ void main() {
 
 	// Edge highlight & inner glow
 	float rim = edge * u_edgeHL * 0.22;
-	float innerGlow = smoothstep(5.0, 0.0, -sdf) * u_edgeHL * 0.14;
+	float innerGlow = (1.0 - smoothstep(0.0, 5.0, inside)) * u_edgeHL * 0.14;
 
 	// Environment-like rim reflection
 	float envRefl = (N.y * 0.5 + 0.5) * fres * 0.08;

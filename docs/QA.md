@@ -13,3 +13,4 @@
 5. Fullscreen auto-hide (`F11`) and `Shell_SecondaryTrayWnd` preservation on `DISPLAY6`.
 6. Stage 5.1 material matrix (`scripts/qa/capture-stage5.1.ps1`): pure black, pure white, red/cyan gradient, high-contrast colour blocks, dark app with text, bright app with text.
 7. Stage 5.2 Z-order & displacement verification (`scripts/qa/capture-stage5.2.ps1` + `scripts/qa/analyze-stage5.2.py`): confirm `dockAboveBg = True` (`TopMost = False` test window) and measure meniscus contrast suppression + edge displacement.
+8. Stage 5.3 production-path optical QA (`scripts/qa/validate-lens-lut.mjs`, `scripts/qa/capture-stage5.3.ps1`, `scripts/qa/analyze-stage5.3.py`, `scripts/qa/measure-stage5.3-perf.ps1`, `scripts/qa/measure-canvas-draw.ps1`): validate LUT bounds/symmetry, freeze genuine `256×24` production pixels under `WDA_EXCLUDEFROMCAPTURE` before debug reveal (`WDA_NONE`), measure 5-zone horizontal/vertical displacement, and log CPU/GPU/Canvas draw latency.

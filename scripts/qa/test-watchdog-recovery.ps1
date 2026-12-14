@@ -160,24 +160,28 @@ try {
   $wdDead.WaitForExit(3000) | Out-Null
   Write-Output ("Case 4 Watchdog missing-PID safe exit: exitCode=$($wdDead.ExitCode) trayVisible=$(Get-TrayVisible) workArea=$(Get-WorkArea)")
 
-  # Test 5: Helper startup failure (missing watchdog binary) -> app still survives safely & restores in-process on WM_CLOSE
+  # Test 5: Helper startup failure (missing watchdog binary) -> fail-closed safe mode (native tray stays visible!)
   $env:LIQUID_TASKBAR_WATCHDOG_PATH = "Z:\nonexistent\missing-taskbar-watchdog.exe"
   $p5 = Start-Process $mainExe -PassThru
   $dock5 = [IntPtr]::Zero
   $sw.Restart()
   while ($sw.ElapsedMilliseconds -lt 7000) {
     $dock5 = [WatchdogQaWin]::FindDock([uint32]$p5.Id)
-    if ($dock5 -ne [IntPtr]::Zero -and (-not (Get-TrayVisible))) { break }
+    if ($dock5 -ne [IntPtr]::Zero) { break }
     Start-Sleep -Milliseconds 150
   }
+  Start-Sleep -Milliseconds 350
+  $visDuring5 = Get-TrayVisible; $waDuring5 = Get-WorkArea
   $wdCount5 = @(Get-Process -Name "taskbar-watchdog" -ErrorAction SilentlyContinue).Count
-  if ($dock5 -eq [IntPtr]::Zero -or $wdCount5 -ne 0) { throw "Case 5 helper startup failure mismatch! dock=$dock5 wdCount=$wdCount5" }
+  if ($dock5 -eq [IntPtr]::Zero -or $wdCount5 -ne 0 -or (-not $visDuring5) -or $waDuring5 -ne $origWorkArea) {
+    throw "Case 5 fail-closed mismatch! dock=$dock5 wdCount=$wdCount5 trayVis=$visDuring5 wa=$waDuring5"
+  }
   [void][WatchdogQaWin]::PostMessage($dock5, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
   $exit5 = $p5.WaitForExit(4000)
   Start-Sleep -Milliseconds 350
   Remove-Item Env:LIQUID_TASKBAR_WATCHDOG_PATH -ErrorAction SilentlyContinue
   $visAfter5 = Get-TrayVisible; $waAfter5 = Get-WorkArea; $stateAfter5 = Get-TrayState
-  Write-Output ("Case 5 Helper Startup Failure Safe Fallback: cleanExit=$exit5 watchdogCount=$wdCount5 trayVisible=$visAfter5 workArea=$waAfter5 abmState=$stateAfter5")
+  Write-Output ("Case 5 Helper Startup Failure Fail-Closed Safe Mode: cleanExit=$exit5 watchdogCount=$wdCount5 trayVisibleDuring=$visDuring5 trayVisibleAfter=$visAfter5 workArea=$waAfter5 abmState=$stateAfter5")
   if (-not $exit5 -or -not $visAfter5 -or $waAfter5 -ne $origWorkArea -or $stateAfter5 -ne $origState) { throw "Case 5 fallback failed!" }
 
   # Test 6: Rust panic/unwind recovery (--debug-panic)

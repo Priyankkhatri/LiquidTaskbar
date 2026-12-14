@@ -14,6 +14,7 @@ public class FailClosedQaWin {
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc f, IntPtr lp);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int n);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder sb, int n);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
@@ -45,6 +46,22 @@ public class FailClosedQaWin {
     abd.hWnd = FindWindow("Shell_TrayWnd", null);
     return (uint)SHAppBarMessage(0x00000004, ref abd);
   }
+
+  public static string FindLoaderModalDialogs() {
+    var hits = new System.Collections.Generic.List<string>();
+    EnumWindows((h, lp) => {
+      if (!IsWindowVisible(h)) return true;
+      var cls = new StringBuilder(64); GetClassName(h, cls, 64);
+      var ttl = new StringBuilder(256); GetWindowText(h, ttl, 256);
+      string t = ttl.ToString();
+      string c = cls.ToString();
+      if ((c == "#32770" && (t.Contains("16-Bit") || t.Contains("Unsupported") || t.Contains("Application Error") || t.Contains("Bad Image") || t.Contains("taskbar-watchdog"))) || t.Contains("Unsupported 16-Bit Application")) {
+        hits.Add(c + ":" + t);
+      }
+      return true;
+    }, IntPtr.Zero);
+    return string.Join("; ", hits);
+  }
 }
 "@
 
@@ -71,6 +88,14 @@ function Cleanup-Procs {
   Start-Sleep -Milliseconds 300
   [void](& $pkgWd "--pid" "999999" "--work-area" "0,0,1920,1080" 2>&1)
   Remove-Item Env:LIQUID_TASKBAR_WATCHDOG_TELEMETRY -ErrorAction SilentlyContinue
+  Remove-Item Env:LIQUID_TASKBAR_SHELL_STATUS_PATH -ErrorAction SilentlyContinue
+}
+
+function Assert-NoLoaderModal([string]$stage) {
+  $modals = [FailClosedQaWin]::FindLoaderModalDialogs()
+  if (-not [string]::IsNullOrWhiteSpace($modals)) {
+    throw "Detected OS modal dialog during $stage`: $modals"
+  }
 }
 
 function Stage-TempCopy([string]$subName, [bool]$includeWatchdog, [string]$customWatchdogExe = $null) {
@@ -91,81 +116,92 @@ function Stage-TempCopy([string]$subName, [bool]$includeWatchdog, [string]$custo
 Cleanup-Procs
 New-Item -ItemType Directory -Path $stageQaRoot -Force | Out-Null
 
-# Compile tiny real Win32 test helper stubs (immediate exit + slow sleep) into artifacts\qa-staged-failclosed
+# Compile tiny genuine 64-bit AMD64 PE32+ helper stubs (/platform:x64) into artifacts\qa-staged-failclosed
 $stubExit  = Join-Path $stageQaRoot "watchdog_stub_exit.exe"
 $stubSleep = Join-Path $stageQaRoot "watchdog_stub_sleep.exe"
-Add-Type -OutputType ConsoleApplication -OutputAssembly $stubExit  -TypeDefinition "using System; public class P { public static void Main() { Environment.Exit(0); } }"
-Add-Type -OutputType ConsoleApplication -OutputAssembly $stubSleep -TypeDefinition "using System; using System.Threading; public class P { public static void Main() { Thread.Sleep(30000); } }"
+$cpX64Exit = New-Object System.CodeDom.Compiler.CompilerParameters
+$cpX64Exit.GenerateExecutable = $true; $cpX64Exit.OutputAssembly = $stubExit; $cpX64Exit.CompilerOptions = "/target:exe /platform:x64"
+Add-Type -CompilerParameters $cpX64Exit -TypeDefinition "using System; public class PStubExit { public static void Main() { Environment.Exit(0); } }"
+$cpX64Sleep = New-Object System.CodeDom.Compiler.CompilerParameters
+$cpX64Sleep.GenerateExecutable = $true; $cpX64Sleep.OutputAssembly = $stubSleep; $cpX64Sleep.CompilerOptions = "/target:exe /platform:x64"
+Add-Type -CompilerParameters $cpX64Sleep -TypeDefinition "using System; using System.Threading; public class PStubSleep { public static void Main() { Thread.Sleep(30000); } }"
 
 $origWorkArea = Get-WorkArea
 $origState    = [FailClosedQaWin]::GetAbmState()
 Write-Output ("Baseline OS State: trayVisible=$(Get-TrayVisible) workArea=$origWorkArea abmState=$origState")
 
+$shellStatusFile = Join-Path $stageQaRoot "shell-status.json"
+Assert-NoLoaderModal "baseline"
+
 try {
+  # Helper to run staged fail-closed launch & read recorded Safe Mode error
+  function Test-StagedSafeModeCase([string]$caseDir, [string]$expectedPrefix) {
+    Remove-Item $shellStatusFile -ErrorAction SilentlyContinue
+    $env:LIQUID_TASKBAR_SHELL_STATUS_PATH = $shellStatusFile
+    $proc = Start-Process (Join-Path $caseDir "liquid-taskbar.exe") -PassThru
+    $cSw = [System.Diagnostics.Stopwatch]::StartNew(); $dockH = [IntPtr]::Zero
+    while ($cSw.ElapsedMilliseconds -lt 15000) {
+      $dockH = [FailClosedQaWin]::FindDock([uint32]$proc.Id)
+      if ($dockH -ne [IntPtr]::Zero -and [FailClosedQaWin]::IsWindowVisible($dockH) -and (Test-Path $shellStatusFile)) { break }
+      Start-Sleep -Milliseconds 120
+    }
+    Start-Sleep -Milliseconds 250
+    Assert-NoLoaderModal $caseDir
+    $vis = Get-TrayVisible; $wa = Get-WorkArea; $wdCnt = @(Get-Process -Name "taskbar-watchdog" -ErrorAction SilentlyContinue).Count
+    $st = if (Test-Path $shellStatusFile) { Get-Content $shellStatusFile -Raw | ConvertFrom-Json } else { $null }
+    [void][FailClosedQaWin]::PostMessage($dockH, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    [void]$proc.WaitForExit(5000)
+    Remove-Item Env:LIQUID_TASKBAR_SHELL_STATUS_PATH -ErrorAction SilentlyContinue
+    if ($dockH -eq [IntPtr]::Zero -or (-not $vis) -or $wa -ne $origWorkArea -or $wdCnt -ne 0 -or (-not $st) -or (-not $st.safeMode) -or ($st.lastError -notlike "$expectedPrefix*")) {
+      throw "Fail-closed mismatch for ${caseDir}: tray=$vis wa=$wa wd=$wdCnt status=$(Get-Content $shellStatusFile -Raw -ErrorAction SilentlyContinue)"
+    }
+    return $st
+  }
+
   # 1. Watchdog executable missing -> staged Release liquid-taskbar stays in Safe Mode (native tray visible, workArea untouched)
   $d1 = Stage-TempCopy "case1-missing" $false
-  $p1 = Start-Process (Join-Path $d1 "liquid-taskbar.exe") -PassThru
-  $sw = [System.Diagnostics.Stopwatch]::StartNew(); $hwnd1 = [IntPtr]::Zero
-  while ($sw.ElapsedMilliseconds -lt 15000) {
-    $hwnd1 = [FailClosedQaWin]::FindDock([uint32]$p1.Id)
-    if ($hwnd1 -ne [IntPtr]::Zero -and [FailClosedQaWin]::IsWindowVisible($hwnd1)) { break }
-    Start-Sleep -Milliseconds 150
-  }
-  Start-Sleep -Milliseconds 500
-  $vis1 = Get-TrayVisible; $wa1 = Get-WorkArea; $wd1 = @(Get-Process -Name "taskbar-watchdog" -ErrorAction SilentlyContinue).Count
-  [void][FailClosedQaWin]::PostMessage($hwnd1, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
-  [void]$p1.WaitForExit(5000)
-  Write-Output ("Case 1 Missing Helper (Fail-Closed Safe Mode): dockShown=$($hwnd1 -ne [IntPtr]::Zero) trayVisible=$vis1 workArea=$wa1 watchdogs=$wd1")
-  if ($hwnd1 -eq [IntPtr]::Zero -or (-not $vis1) -or $wa1 -ne $origWorkArea -or $wd1 -ne 0) { throw "Case 1 failed!" }
+  $st1 = Test-StagedSafeModeCase $d1 "watchdog_executable_missing"
+  Write-Output ("Case 1 Missing Helper (Fail-Closed Safe Mode): trayVisible=$(Get-TrayVisible) workArea=$(Get-WorkArea) safeMode=$($st1.safeMode) lastError=$($st1.lastError) modals=0")
 
-  # 2. Watchdog executable corrupt / fails to launch -> stays in Safe Mode
-  $d2 = Stage-TempCopy "case2-corrupt" $false
-  Set-Content (Join-Path $d2 "taskbar-watchdog.exe") -Value "CORRUPT_NON_PE_BINARY" -Encoding Ascii
-  $p2 = Start-Process (Join-Path $d2 "liquid-taskbar.exe") -PassThru
-  $sw.Restart(); $hwnd2 = [IntPtr]::Zero
-  while ($sw.ElapsedMilliseconds -lt 15000) {
-    $hwnd2 = [FailClosedQaWin]::FindDock([uint32]$p2.Id)
-    if ($hwnd2 -ne [IntPtr]::Zero -and [FailClosedQaWin]::IsWindowVisible($hwnd2)) { break }
-    Start-Sleep -Milliseconds 150
-  }
-  Start-Sleep -Milliseconds 500
-  $vis2 = Get-TrayVisible; $wa2 = Get-WorkArea; $wd2 = @(Get-Process -Name "taskbar-watchdog" -ErrorAction SilentlyContinue).Count
-  [void][FailClosedQaWin]::PostMessage($hwnd2, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
-  [void]$p2.WaitForExit(5000)
-  Write-Output ("Case 2 Launch Failure (Corrupt Helper): dockShown=$($hwnd2 -ne [IntPtr]::Zero) trayVisible=$vis2 workArea=$wa2 watchdogs=$wd2")
-  if ($hwnd2 -eq [IntPtr]::Zero -or (-not $vis2) -or $wa2 -ne $origWorkArea -or $wd2 -ne 0) { throw "Case 2 failed!" }
+  # 2. Malformed PE binaries rejected BEFORE CreateProcess -> zero 16-Bit popup dialogs, Safe Mode error recorded
+  # 2a: Non-MZ plaintext bytes (previously triggered Unsupported 16-Bit Application dialog)
+  $d2a = Stage-TempCopy "case2a-non-mz" $false
+  [System.IO.File]::WriteAllBytes((Join-Path $d2a "taskbar-watchdog.exe"), [System.Text.Encoding]::ASCII.GetBytes("CORRUPT_NON_PE_BINARY"))
+  $st2a = Test-StagedSafeModeCase $d2a "watchdog_invalid_mz_signature"
+  # 2b: Valid MZ + e_lfanew pointing to invalid PE signature
+  $d2b = Stage-TempCopy "case2b-bad-pe" $false
+  $badPe = New-Object byte[] 256
+  $badPe[0] = 0x4D; $badPe[1] = 0x5A; $badPe[60] = 0x80
+  [System.Text.Encoding]::ASCII.GetBytes("BAD!").CopyTo($badPe, 0x80)
+  [System.IO.File]::WriteAllBytes((Join-Path $d2b "taskbar-watchdog.exe"), $badPe)
+  $st2b = Test-StagedSafeModeCase $d2b "watchdog_invalid_pe_signature"
+  # 2c: Valid MZ + PE + AMD64 + PE32 (0x010B instead of PE32+ 0x020B)
+  $d2c = Stage-TempCopy "case2c-not-pe32plus" $false
+  $pe32 = New-Object byte[] 512
+  $pe32[0] = 0x4D; $pe32[1] = 0x5A; $pe32[60] = 0x80
+  $pe32[0x80] = 0x50; $pe32[0x81] = 0x45; $pe32[0x82] = 0x00; $pe32[0x83] = 0x00 # PE\0\0
+  $pe32[0x84] = 0x64; $pe32[0x85] = 0x86 # AMD64 (0x8664)
+  $pe32[0x94] = 0xE0; $pe32[0x95] = 0x00 # SizeOfOptionalHeader = 224
+  $pe32[0x96] = 0x02; $pe32[0x97] = 0x00 # IMAGE_FILE_EXECUTABLE_IMAGE
+  $pe32[0x98] = 0x0B; $pe32[0x99] = 0x01 # PE32 magic 0x010B (NOT PE32+ 0x020B)
+  [System.IO.File]::WriteAllBytes((Join-Path $d2c "taskbar-watchdog.exe"), $pe32)
+  $st2c = Test-StagedSafeModeCase $d2c "watchdog_not_pe32_plus"
+  # 2d: Valid MZ + PE + wrong machine architecture (x86 0x014C instead of AMD64 0x8664)
+  $d2d = Stage-TempCopy "case2d-x86-arch" $false
+  $peX86 = [byte[]]$pe32.Clone(); $peX86[0x84] = 0x4C; $peX86[0x85] = 0x01
+  [System.IO.File]::WriteAllBytes((Join-Path $d2d "taskbar-watchdog.exe"), $peX86)
+  $st2d = Test-StagedSafeModeCase $d2d "watchdog_unsupported_machine_arch"
+  Write-Output ("Case 2 Malformed PE Pre-Validation (Zero Modals): nonMz=$($st2a.lastError) badPe=$($st2b.lastError) nonPe32Plus=$($st2c.lastError) x86Arch=$($st2d.lastError) trayVisible=$(Get-TrayVisible) modals=0")
 
   # 3. Watchdog exits immediately after launch without signaling ready -> fails closed
   $d3 = Stage-TempCopy "case3-exit-immediately" $false $stubExit
-  $p3 = Start-Process (Join-Path $d3 "liquid-taskbar.exe") -PassThru
-  $sw.Restart(); $hwnd3 = [IntPtr]::Zero
-  while ($sw.ElapsedMilliseconds -lt 15000) {
-    $hwnd3 = [FailClosedQaWin]::FindDock([uint32]$p3.Id)
-    if ($hwnd3 -ne [IntPtr]::Zero -and [FailClosedQaWin]::IsWindowVisible($hwnd3)) { break }
-    Start-Sleep -Milliseconds 150
-  }
-  Start-Sleep -Milliseconds 500
-  $vis3 = Get-TrayVisible; $wa3 = Get-WorkArea; $wd3 = @(Get-Process -Name "taskbar-watchdog" -ErrorAction SilentlyContinue).Count
-  [void][FailClosedQaWin]::PostMessage($hwnd3, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
-  [void]$p3.WaitForExit(5000)
-  Write-Output ("Case 3 Immediate-Exit Stub (No Ready Signal): dockShown=$($hwnd3 -ne [IntPtr]::Zero) trayVisible=$vis3 workArea=$wa3 watchdogs=$wd3")
-  if ($hwnd3 -eq [IntPtr]::Zero -or (-not $vis3) -or $wa3 -ne $origWorkArea -or $wd3 -ne 0) { throw "Case 3 failed!" }
+  $st3 = Test-StagedSafeModeCase $d3 "watchdog_exited_before_ready"
+  Write-Output ("Case 3 Immediate-Exit Stub (No Ready Signal): trayVisible=$(Get-TrayVisible) workArea=$(Get-WorkArea) lastError=$($st3.lastError) watchdogs=0")
 
   # 4. Watchdog readiness handshake timeout (sleeps > 1800ms without signaling ready) -> fails closed & kills hung helper
   $d4 = Stage-TempCopy "case4-timeout" $false $stubSleep
-  $p4 = Start-Process (Join-Path $d4 "liquid-taskbar.exe") -PassThru
-  $sw.Restart(); $hwnd4 = [IntPtr]::Zero
-  while ($sw.ElapsedMilliseconds -lt 18000) {
-    $hwnd4 = [FailClosedQaWin]::FindDock([uint32]$p4.Id)
-    if ($hwnd4 -ne [IntPtr]::Zero -and [FailClosedQaWin]::IsWindowVisible($hwnd4)) { break }
-    Start-Sleep -Milliseconds 150
-  }
-  Start-Sleep -Milliseconds 500
-  $vis4 = Get-TrayVisible; $wa4 = Get-WorkArea; $wd4 = @(Get-Process -Name "taskbar-watchdog" -ErrorAction SilentlyContinue).Count
-  [void][FailClosedQaWin]::PostMessage($hwnd4, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
-  [void]$p4.WaitForExit(5000)
-  Write-Output ("Case 4 Handshake Timeout (Hung Helper Killed): dockShown=$($hwnd4 -ne [IntPtr]::Zero) trayVisible=$vis4 workArea=$wa4 watchdogs=$wd4")
-  if ($hwnd4 -eq [IntPtr]::Zero -or (-not $vis4) -or $wa4 -ne $origWorkArea -or $wd4 -ne 0) { throw "Case 4 failed!" }
+  $st4 = Test-StagedSafeModeCase $d4 "watchdog_ready_timeout"
+  Write-Output ("Case 4 Handshake Timeout (Hung Helper Killed): trayVisible=$(Get-TrayVisible) workArea=$(Get-WorkArea) lastError=$($st4.lastError) watchdogs=0")
 
   # 5. Invalid/Mismatched Inherited Handle Proof (GetProcessId mismatch -> rejected -> OpenProcess fallback monitors REAL parent!)
   # Launch decoy (target for wrong handle) + realTarget (intended --pid parent)
@@ -245,7 +281,7 @@ public class MismatchLauncher {
   $env:LIQUID_TASKBAR_WATCHDOG_TELEMETRY = $telFile
   $p7 = Start-Process $pkgMain -PassThru
   $hwnd7 = [IntPtr]::Zero; $wd7 = $null
-  $sw.Restart()
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
   while ($sw.ElapsedMilliseconds -lt 20000) {
     $hwnd7 = [FailClosedQaWin]::FindDock([uint32]$p7.Id)
     $wd7 = Get-Process -Name "taskbar-watchdog" -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -307,6 +343,7 @@ public class MismatchLauncher {
     throw "Case 9 clean WM_CLOSE failed!"
   }
 
+  Assert-NoLoaderModal "post-run"
   Write-Output "ALL_10_FAILCLOSED_STAGE631_TESTS_PASSED"
 } finally {
   Cleanup-Procs

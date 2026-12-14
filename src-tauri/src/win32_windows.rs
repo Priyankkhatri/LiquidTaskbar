@@ -514,3 +514,25 @@ pub fn launch_executable(exe_path: &str) {
     }
     let _ = std::process::Command::new(exe_path).spawn();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adler32_matches_known_vector() {
+        assert_eq!(adler32(b"Wikipedia"), 0x11E6_0398);
+    }
+
+    #[test]
+    fn crc32_matches_known_vector() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn encodes_valid_png_data_url() {
+        let rgba = [255u8, 0, 128, 255, 0, 255, 64, 255, 10, 20, 30, 255, 40, 50, 60, 255];
+        let url = encode_rgba_png_data_url(2, 2, &rgba);
+        assert!(url.starts_with("data:image/png;base64,iVBORw0KGgo"));
+    }
+}

@@ -6,7 +6,10 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, DuplicateHandle, BOOL, DUPLICATE_HANDLE_OPTIONS, HANDLE, HWND, LPARAM, POINT,
+    RECT,
+};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
     GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt,
@@ -16,7 +19,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
 };
-use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, SetEvent, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
@@ -71,6 +74,11 @@ fn watchdog_state() -> &'static Mutex<Option<WatchdogHandle>> {
 }
 
 fn resolve_watchdog_exe() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Ok(override_path) = std::env::var("LIQUID_TASKBAR_WATCHDOG_PATH") {
+        let p = PathBuf::from(override_path.trim());
+        return if p.exists() { Some(p) } else { None };
+    }
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     let direct = dir.join("taskbar-watchdog.exe");
@@ -136,16 +144,43 @@ pub fn ensure_watchdog_started() -> bool {
         _ => return false,
     };
 
+    let mut inherited_proc = HANDLE::default();
+    let has_inherited_proc = unsafe {
+        let cur = GetCurrentProcess();
+        DuplicateHandle(
+            cur,
+            cur,
+            cur,
+            &mut inherited_proc,
+            PROCESS_SYNCHRONIZE.0,
+            true,
+            DUPLICATE_HANDLE_OPTIONS(0),
+        )
+        .is_ok()
+            && !inherited_proc.0.is_null()
+    };
+
     let mut cmd = Command::new(exe_path);
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd.arg("--pid").arg(pid.to_string());
+    if has_inherited_proc {
+        cmd.arg("--parent-handle")
+            .arg((inherited_proc.0 as isize).to_string());
+    }
     cmd.arg("--stop-event").arg(&event_name);
     if let Some(r) = orig {
         cmd.arg("--work-area")
             .arg(format!("{},{},{},{}", r.left, r.top, r.right, r.bottom));
     }
 
-    match cmd.spawn() {
+    let spawn_res = cmd.spawn();
+    if has_inherited_proc {
+        unsafe {
+            let _ = CloseHandle(inherited_proc);
+        }
+    }
+
+    match spawn_res {
         Ok(child) => {
             *guard = Some(WatchdogHandle {
                 child,

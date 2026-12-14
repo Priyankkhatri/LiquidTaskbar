@@ -9,7 +9,7 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_A,
     VK_D, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_N,
-    VK_VOLUME_MUTE,
+    VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 
 #[derive(Serialize, Clone)]
@@ -191,4 +191,57 @@ pub fn media_action(action: &str) {
         _ => VK_MEDIA_PLAY_PAUSE,
     };
     send_vk(vk);
+}
+
+pub fn adjust_volume(delta: i32) {
+    if delta > 0 {
+        send_vk(VK_VOLUME_UP);
+    } else if delta < 0 {
+        send_vk(VK_VOLUME_DOWN);
+    }
+}
+
+pub fn get_run_at_startup() -> bool {
+    let output = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "LiquidTaskbar",
+        ])
+        .output();
+    matches!(output, Ok(o) if o.status.success())
+}
+
+pub fn set_run_at_startup(enable: bool) -> bool {
+    if enable {
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| r"D:\LiquidTaskbar\src-tauri\target\release\liquid-taskbar.exe".to_string());
+        let val = format!("\"{}\"", exe);
+        let _ = std::process::Command::new("reg")
+            .args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "LiquidTaskbar",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &val,
+                "/f",
+            ])
+            .output();
+    } else {
+        let _ = std::process::Command::new("reg")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "LiquidTaskbar",
+                "/f",
+            ])
+            .output();
+    }
+    get_run_at_startup()
 }

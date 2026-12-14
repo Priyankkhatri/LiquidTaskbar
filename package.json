@@ -9,7 +9,8 @@
     "typecheck": "tsc --noEmit",
     "test:lut": "node scripts/qa/test-lens-lut.mjs",
     "test:webgl": "node scripts/qa/test-webgl-config.mjs",
-    "check": "tsc --noEmit && vite build && npm run test:lut && npm run test:webgl",
+    "test:migration": "node scripts/qa/test-theme-migration.mjs",
+    "check": "tsc --noEmit && vite build && npm run test:lut && npm run test:webgl && npm run test:migration",
     "tauri": "tauri"
   },
   "keywords": [],

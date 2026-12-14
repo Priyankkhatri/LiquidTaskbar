@@ -11,3 +11,4 @@
 3. Leaving dock mid-animation.
 4. Dark vs. bright desktop backgrounds (adaptive `avgLuma` ink).
 5. Fullscreen auto-hide (`F11`) and `Shell_SecondaryTrayWnd` preservation on `DISPLAY6`.
+6. Stage 5.1 material matrix (`scripts/qa/capture-stage5.1.ps1`): pure black, pure white, red/cyan gradient, high-contrast colour blocks, dark app with text, bright app with text.

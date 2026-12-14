@@ -81,6 +81,16 @@ fn close_window(hwnd: isize) {
 }
 
 #[tauri::command]
+fn minimize_window(hwnd: isize) {
+    win32_windows::minimize_window(hwnd);
+}
+
+#[tauri::command]
+fn open_ms_settings(page: String) {
+    win32_system::open_ms_settings(&page);
+}
+
+#[tauri::command]
 fn launch_app(exe_path: String) {
     win32_windows::launch_executable(&exe_path);
 }
@@ -169,6 +179,8 @@ pub fn run() {
             get_dock_environment,
             activate_window,
             close_window,
+            minimize_window,
+            open_ms_settings,
             launch_app,
             open_start_menu,
             get_system_status,

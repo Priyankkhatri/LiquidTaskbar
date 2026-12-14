@@ -1,5 +1,6 @@
+import { useState } from "react";
 import { motion } from "framer-motion";
-import { RotateCcw, X } from "lucide-react";
+import { Check, Copy, RotateCcw, X } from "lucide-react";
 import { DEFAULT_THEME, DockMode, THEME_PRESETS, ThemeConfig } from "../types";
 
 interface Props {
@@ -17,6 +18,15 @@ export function CustomizerPanel({
   onChange,
   onClose,
 }: Props) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopyTheme = () => {
+    navigator.clipboard?.writeText(JSON.stringify(theme, null, 2)).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    }).catch(() => {});
+  };
+
   return (
     <motion.div
       className="customizer-drawer"
@@ -31,6 +41,14 @@ export function CustomizerPanel({
           <div className="customizer-sub">Live theme, Win32 shell & spring physics</div>
         </div>
         <div style={{ display: "flex", gap: 6 }}>
+          <button
+            type="button"
+            className="icon-close-btn"
+            onClick={handleCopyTheme}
+            title="Copy Theme JSON"
+          >
+            {copied ? <Check size={13} /> : <Copy size={13} />}
+          </button>
           <button
             type="button"
             className="icon-close-btn"
@@ -110,6 +128,15 @@ export function CustomizerPanel({
             type="checkbox"
             checked={runAtStartup}
             onChange={(e) => onToggleStartup(e.target.checked)}
+          />
+        </label>
+
+        <label className="control-toggle">
+          <span>RAM Usage Pill</span>
+          <input
+            type="checkbox"
+            checked={theme.showSystemStats}
+            onChange={(e) => onChange({ showSystemStats: e.target.checked })}
           />
         </label>
 

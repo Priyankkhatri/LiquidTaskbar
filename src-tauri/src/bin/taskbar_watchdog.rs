@@ -11,8 +11,8 @@ use windows::Win32::System::Console::{
     CTRL_SHUTDOWN_EVENT,
 };
 use windows::Win32::System::Threading::{
-    OpenEventW, OpenProcess, WaitForMultipleObjects, EVENT_MODIFY_STATE, INFINITE,
-    PROCESS_SYNCHRONIZE, SYNCHRONIZATION_ACCESS_RIGHTS,
+    GetProcessId, OpenEventW, OpenProcess, SetEvent, WaitForMultipleObjects, EVENT_MODIFY_STATE,
+    INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, SYNCHRONIZATION_ACCESS_RIGHTS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, ShowWindow, SystemParametersInfoW, SPIF_SENDCHANGE,
@@ -81,12 +81,45 @@ fn parse_rect(s: &str) -> Option<RECT> {
     }
 }
 
+fn write_telemetry(
+    path: Option<&str>,
+    mechanism: &str,
+    rejected_reason: Option<&str>,
+    expected_pid: Option<u32>,
+    inherited_raw: Option<isize>,
+    validated_pid: Option<u32>,
+    stop_opened: bool,
+    ready_signaled: bool,
+    wait_result: &str,
+) {
+    let Some(p) = path else {
+        return;
+    };
+    let rej_json = match rejected_reason {
+        Some(r) => format!("\"{}\"", r),
+        None => "null".to_string(),
+    };
+    let exp_json = expected_pid.map_or_else(|| "null".to_string(), |v| v.to_string());
+    let inh_json = inherited_raw.map_or_else(|| "null".to_string(), |v| v.to_string());
+    let val_json = validated_pid.map_or_else(|| "null".to_string(), |v| v.to_string());
+    let payload = format!(
+        "{{\"mechanism\":\"{}\",\"rejectedReason\":{},\"expectedPid\":{},\"inheritedHandleRaw\":{},\"validatedHandlePid\":{},\"stopEventOpened\":{},\"readyEventSignaled\":{},\"waitResult\":\"{}\"}}",
+        mechanism, rej_json, exp_json, inh_json, val_json, stop_opened, ready_signaled, wait_result
+    );
+    let _ = std::fs::write(p, payload);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut parent_pid: Option<u32> = None;
     let mut parent_handle_raw: Option<isize> = None;
     let mut stop_event_name: Option<String> = None;
+    let mut ready_event_name: Option<String> = None;
     let mut work_area: Option<RECT> = None;
+    let mut telemetry_file: Option<String> = std::env::var("LIQUID_TASKBAR_WATCHDOG_TELEMETRY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let mut i = 1;
     while i < args.len() {
@@ -107,6 +140,14 @@ fn main() {
                 stop_event_name = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--ready-event" if i + 1 < args.len() => {
+                ready_event_name = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--telemetry-file" if i + 1 < args.len() => {
+                telemetry_file = Some(args[i + 1].clone());
+                i += 2;
+            }
             _ => i += 1,
         }
     }
@@ -117,42 +158,178 @@ fn main() {
     }
 
     if parent_pid.is_none() && parent_handle_raw.is_none() {
-        return;
+        std::process::exit(1);
     }
+
+    let tel_path = telemetry_file.as_deref();
 
     unsafe {
         let mut proc_handle: Option<HANDLE> = None;
+        let mut mechanism = "uninitialized";
+        let mut rejected_reason: Option<&str> = None;
+        let mut validated_pid: Option<u32> = None;
+
         if let Some(raw) = parent_handle_raw {
             if raw != 0 {
                 let candidate = HANDLE(raw as *mut c_void);
                 let mut flags = 0u32;
                 if GetHandleInformation(candidate, &mut flags).is_ok() {
-                    proc_handle = Some(candidate);
+                    let handle_pid = GetProcessId(candidate);
+                    match parent_pid {
+                        Some(expected) if handle_pid != 0 && handle_pid == expected => {
+                            proc_handle = Some(candidate);
+                            mechanism = "inherited_handle_validated";
+                            validated_pid = Some(handle_pid);
+                        }
+                        Some(_) => {
+                            rejected_reason = Some(if handle_pid == 0 {
+                                "inherited_handle_not_process"
+                            } else {
+                                "inherited_handle_pid_mismatch"
+                            });
+                            let _ = CloseHandle(candidate);
+                        }
+                        None if handle_pid != 0 => {
+                            proc_handle = Some(candidate);
+                            mechanism = "inherited_handle_validated";
+                            validated_pid = Some(handle_pid);
+                        }
+                        None => {
+                            rejected_reason = Some("inherited_handle_not_process");
+                            let _ = CloseHandle(candidate);
+                        }
+                    }
+                } else {
+                    rejected_reason = Some("inherited_handle_invalid");
                 }
+            } else {
+                rejected_reason = Some("inherited_handle_null");
             }
         }
+
         let proc_handle = match proc_handle {
             Some(h) => h,
-            None => match parent_pid.and_then(|pid| OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok())
-            {
-                Some(h) => h,
+            None => match parent_pid.and_then(|pid| {
+                OpenProcess(
+                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    pid,
+                )
+                .ok()
+            }) {
+                Some(h) => {
+                    mechanism = "open_process_fallback";
+                    let opened_pid = GetProcessId(h);
+                    validated_pid = if opened_pid != 0 {
+                        Some(opened_pid)
+                    } else {
+                        parent_pid
+                    };
+                    h
+                }
                 None => {
-                    // Main process is already gone before watchdog opened its handle -> recover immediately
-                    recover_taskbar_and_workarea();
-                    return;
+                    write_telemetry(
+                        tel_path,
+                        "open_process_failed",
+                        rejected_reason,
+                        parent_pid,
+                        parent_handle_raw,
+                        None,
+                        false,
+                        false,
+                        "parent_missing_or_inaccessible",
+                    );
+                    if ready_event_name.is_none() {
+                        // Standalone dead-PID recovery invocation
+                        recover_taskbar_and_workarea();
+                        return;
+                    }
+                    // Fail-closed: exit without signaling ready event so parent does not hide taskbar
+                    std::process::exit(2);
                 }
             },
         };
 
-        let stop_handle: Option<HANDLE> = stop_event_name.and_then(|name| {
-            let wide = HSTRING::from(name);
-            OpenEventW(
+        let stop_handle: Option<HANDLE> = if let Some(ref name) = stop_event_name {
+            let wide = HSTRING::from(name.as_str());
+            match OpenEventW(
                 SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000) | EVENT_MODIFY_STATE,
                 false,
                 &wide,
-            )
-            .ok()
-        });
+            ) {
+                Ok(h) => Some(h),
+                Err(_) => {
+                    let _ = CloseHandle(proc_handle);
+                    write_telemetry(
+                        tel_path,
+                        mechanism,
+                        rejected_reason,
+                        parent_pid,
+                        parent_handle_raw,
+                        validated_pid,
+                        false,
+                        false,
+                        "stop_event_open_failed",
+                    );
+                    std::process::exit(3);
+                }
+            }
+        } else {
+            None
+        };
+
+        let ready_signaled = if let Some(ref rname) = ready_event_name {
+            let rwide = HSTRING::from(rname.as_str());
+            match OpenEventW(EVENT_MODIFY_STATE, false, &rwide) {
+                Ok(rh) => {
+                    write_telemetry(
+                        tel_path,
+                        mechanism,
+                        rejected_reason,
+                        parent_pid,
+                        parent_handle_raw,
+                        validated_pid,
+                        stop_handle.is_some(),
+                        true,
+                        "entering_wait",
+                    );
+                    let _ = SetEvent(rh);
+                    let _ = CloseHandle(rh);
+                    true
+                }
+                Err(_) => {
+                    if let Some(sh) = stop_handle {
+                        let _ = CloseHandle(sh);
+                    }
+                    let _ = CloseHandle(proc_handle);
+                    write_telemetry(
+                        tel_path,
+                        mechanism,
+                        rejected_reason,
+                        parent_pid,
+                        parent_handle_raw,
+                        validated_pid,
+                        stop_handle.is_some(),
+                        false,
+                        "ready_event_open_failed",
+                    );
+                    std::process::exit(4);
+                }
+            }
+        } else {
+            write_telemetry(
+                tel_path,
+                mechanism,
+                rejected_reason,
+                parent_pid,
+                parent_handle_raw,
+                validated_pid,
+                stop_handle.is_some(),
+                false,
+                "entering_wait",
+            );
+            false
+        };
 
         let wait_res = if let Some(sh) = stop_handle {
             let handles = [sh, proc_handle];
@@ -169,8 +346,22 @@ fn main() {
         // If index 0 (stop_event) fired -> clean shutdown already handled/acknowledged by main.
         // If proc_handle fired (or no stop_event existed) -> recover immediately.
         let stop_signaled = stop_handle.is_some() && wait_res == WAIT_OBJECT_0;
-        if !stop_signaled {
+        let final_status = if stop_signaled {
+            "stop_event_signaled"
+        } else {
             recover_taskbar_and_workarea();
-        }
+            "parent_terminated_recovered"
+        };
+        write_telemetry(
+            tel_path,
+            mechanism,
+            rejected_reason,
+            parent_pid,
+            parent_handle_raw,
+            validated_pid,
+            stop_handle.is_some(),
+            ready_signaled,
+            final_status,
+        );
     }
 }

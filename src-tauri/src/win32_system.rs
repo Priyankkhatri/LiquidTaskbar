@@ -1,0 +1,194 @@
+use serde::Serialize;
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::Win32::NetworkManagement::IpHelper::{GetIfTable, MIB_IFTABLE};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_A,
+    VK_D, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_N,
+    VK_VOLUME_MUTE,
+};
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemStatus {
+    pub battery_percent: u8,
+    pub is_charging: bool,
+    pub has_battery: bool,
+    pub volume_percent: u8,
+    pub is_muted: bool,
+    pub wifi_connected: bool,
+}
+
+fn read_battery() -> (u8, bool, bool) {
+    unsafe {
+        let mut sps = SYSTEM_POWER_STATUS::default();
+        if GetSystemPowerStatus(&mut sps).is_ok() {
+            let has_battery = (sps.BatteryFlag & 128) == 0;
+            let pct = if sps.BatteryLifePercent <= 100 {
+                sps.BatteryLifePercent
+            } else {
+                100
+            };
+            let charging = sps.ACLineStatus == 1 || (sps.BatteryFlag & 8) != 0;
+            return (pct, charging, has_battery);
+        }
+    }
+    (100, false, false)
+}
+
+fn read_volume() -> (u8, bool) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        {
+            if let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+                if let Ok(ep) = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                    let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                    let scalar = ep.GetMasterVolumeLevelScalar().unwrap_or(1.0);
+                    return ((scalar * 100.0).round().clamp(0.0, 100.0) as u8, muted);
+                }
+            }
+        }
+    }
+    (100, false)
+}
+
+fn read_network_connected() -> bool {
+    unsafe {
+        let mut size: u32 = 0;
+        let _ = GetIfTable(None, &mut size, false);
+        if size == 0 {
+            return false;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let ptr = buf.as_mut_ptr() as *mut MIB_IFTABLE;
+        if GetIfTable(Some(ptr), &mut size, false) == 0 {
+            let table = &*ptr;
+            let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+            for row in rows {
+                // IF_TYPE_IEEE80211 = 71 (Wi-Fi), IF_TYPE_ETHERNET_CSMACD = 6 (Ethernet)
+                if (row.dwType == 71 || row.dwType == 6) && row.dwOperStatus.0 == 5 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn get_system_status() -> SystemStatus {
+    let (battery_percent, is_charging, has_battery) = read_battery();
+    let (volume_percent, is_muted) = read_volume();
+    let wifi_connected = read_network_connected();
+    SystemStatus {
+        battery_percent,
+        is_charging,
+        has_battery,
+        volume_percent,
+        is_muted,
+        wifi_connected,
+    }
+}
+
+fn send_vk(vk: VIRTUAL_KEY) {
+    unsafe {
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        ..Default::default()
+                    },
+                },
+            },
+        ];
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn send_win_chord(vk: VIRTUAL_KEY) {
+    unsafe {
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(VK_LWIN.0),
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(VK_LWIN.0),
+                        dwFlags: KEYEVENTF_KEYUP,
+                        ..Default::default()
+                    },
+                },
+            },
+        ];
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+pub fn toggle_mute() {
+    send_vk(VK_VOLUME_MUTE);
+}
+
+pub fn open_quick_settings() {
+    send_win_chord(VK_A);
+}
+
+pub fn open_notifications() {
+    send_win_chord(VK_N);
+}
+
+pub fn show_desktop() {
+    send_win_chord(VK_D);
+}
+
+pub fn media_action(action: &str) {
+    let vk = match action {
+        "prev" => VK_MEDIA_PREV_TRACK,
+        "next" => VK_MEDIA_NEXT_TRACK,
+        _ => VK_MEDIA_PLAY_PAUSE,
+    };
+    send_vk(vk);
+}

@@ -2,10 +2,19 @@
 name = "liquid-taskbar"
 version = "0.1.0"
 edition = "2021"
+default-run = "liquid-taskbar"
 
 [lib]
 name = "liquid_taskbar_lib"
 crate-type = ["rlib"]
+
+[[bin]]
+name = "liquid-taskbar"
+path = "src/main.rs"
+
+[[bin]]
+name = "taskbar-watchdog"
+path = "src/bin/taskbar_watchdog.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -33,5 +42,6 @@ windows = { version = "0.58", features = [
   "Win32_NetworkManagement_IpHelper",
   "Win32_Networking_WinSock",
   "Win32_System_SystemInformation",
-  "Win32_System_Console"
+  "Win32_System_Console",
+  "Win32_Security"
 ] }

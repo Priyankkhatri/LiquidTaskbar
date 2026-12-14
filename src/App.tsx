@@ -7,6 +7,7 @@ import {
   BatteryMedium,
   Bell,
   LayoutGrid,
+  Minus,
   Pin,
   PinOff,
   Play,
@@ -331,7 +332,7 @@ export default function App() {
   const timeText = now.toLocaleTimeString([], {
     hour: "2-digit",
     minute: "2-digit",
-    hour12: false,
+    hour12: !theme.use24HourClock,
   });
   const dateText = now
     .toLocaleDateString("en-GB", {
@@ -390,17 +391,29 @@ export default function App() {
               <span>{ctxMenu.item.isPinned ? "Unpin from Dock" : "Pin to Dock"}</span>
             </button>
             {ctxMenu.item.hwnd && (
-              <button
-                type="button"
-                className="danger"
-                onClick={() => {
-                  invoke("close_window", { hwnd: ctxMenu.item.hwnd }).catch(() => {});
-                  setCtxMenu(null);
-                }}
-              >
-                <XCircle size={13} />
-                <span>Close Window</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    invoke("minimize_window", { hwnd: ctxMenu.item.hwnd }).catch(() => {});
+                    setCtxMenu(null);
+                  }}
+                >
+                  <Minus size={13} />
+                  <span>Minimize Window</span>
+                </button>
+                <button
+                  type="button"
+                  className="danger"
+                  onClick={() => {
+                    invoke("close_window", { hwnd: ctxMenu.item.hwnd }).catch(() => {});
+                    setCtxMenu(null);
+                  }}
+                >
+                  <XCircle size={13} />
+                  <span>Close Window</span>
+                </button>
+              </>
             )}
           </motion.div>
         )}
@@ -587,7 +600,8 @@ export default function App() {
             type="button"
             className="dock-clock-btn"
             onClick={() => invoke("open_notifications").catch(() => {})}
-            title="Date, Time & Notifications"
+            onDoubleClick={() => invoke("open_ms_settings", { page: "dateandtime" }).catch(() => {})}
+            title="Click: Notifications | Double-click: Date & Time Settings"
           >
             <span className="clock-time">{timeText}</span>
             <span className="clock-date">{dateText}</span>

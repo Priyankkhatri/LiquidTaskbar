@@ -12,6 +12,8 @@ export interface ThemeConfig {
   autoHide: boolean;
   showMediaControls: boolean;
   showSystemStats: boolean;
+  showTaskView: boolean;
+  showDate: boolean;
   use24HourClock: boolean;
   excludeFromCapture: boolean;
   glassOpacity: number;
@@ -110,6 +112,8 @@ export const DEFAULT_THEME: ThemeConfig = {
   autoHide: false,
   showMediaControls: true,
   showSystemStats: false,
+  showTaskView: true,
+  showDate: true,
   use24HourClock: true,
   excludeFromCapture: false,
   glassOpacity: 0.08,

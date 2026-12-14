@@ -281,6 +281,12 @@ mod tests {
         assert!(!mons.is_empty());
         assert!(mons.iter().any(|m| m.is_primary && m.width > 0 && m.height > 0));
     }
+
+    #[test]
+    fn dpi_scale_defaults_to_positive() {
+        let scale = get_dpi_scale(HWND(std::ptr::null_mut()));
+        assert!(scale >= 1.0);
+    }
 }
 
 #[derive(Serialize)]

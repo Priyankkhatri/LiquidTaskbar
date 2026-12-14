@@ -1,9 +1,12 @@
 use serde::Serialize;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
     GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt,
@@ -13,6 +16,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
 };
+use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
@@ -53,7 +57,147 @@ static NATIVE_TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static EXCLUDE_FROM_CAPTURE: AtomicBool = AtomicBool::new(false);
 static MAIN_DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 static RECOVERY_INSTALLED: AtomicBool = AtomicBool::new(false);
+static WATCHDOG_SEQ: AtomicU64 = AtomicU64::new(1);
 static SAVED_WORK_AREA: OnceLock<Mutex<Option<RECT>>> = OnceLock::new();
+static WATCHDOG_STATE: OnceLock<Mutex<Option<WatchdogHandle>>> = OnceLock::new();
+
+struct WatchdogHandle {
+    child: Child,
+    stop_event_raw: isize,
+}
+
+fn watchdog_state() -> &'static Mutex<Option<WatchdogHandle>> {
+    WATCHDOG_STATE.get_or_init(|| Mutex::new(None))
+}
+
+fn resolve_watchdog_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let direct = dir.join("taskbar-watchdog.exe");
+    if direct.exists() {
+        return Some(direct);
+    }
+    let parent = dir.parent()?.join("taskbar-watchdog.exe");
+    if parent.exists() {
+        return Some(parent);
+    }
+    None
+}
+
+fn get_or_capture_work_area() -> Option<RECT> {
+    if let Ok(mut guard) = saved_work_area().lock() {
+        if let Some(orig) = *guard {
+            return Some(orig);
+        }
+        let mut orig = RECT::default();
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut orig as *mut RECT as *mut c_void),
+                Default::default(),
+            )
+            .is_ok()
+        };
+        if ok {
+            *guard = Some(orig);
+            return Some(orig);
+        }
+    }
+    None
+}
+
+pub fn ensure_watchdog_started() -> bool {
+    let Ok(mut guard) = watchdog_state().lock() else {
+        return false;
+    };
+    if let Some(ref mut existing) = *guard {
+        if matches!(existing.child.try_wait(), Ok(None)) {
+            return true;
+        }
+        unsafe {
+            let _ = CloseHandle(HANDLE(existing.stop_event_raw as *mut c_void));
+        }
+        *guard = None;
+    }
+
+    let Some(exe_path) = resolve_watchdog_exe() else {
+        eprintln!("taskbar-watchdog.exe not found; using in-process recovery hooks only.");
+        return false;
+    };
+
+    let orig = get_or_capture_work_area();
+    let seq = WATCHDOG_SEQ.fetch_add(1, Ordering::SeqCst);
+    let pid = std::process::id();
+    let event_name = format!("Local\\LiquidTaskbarWatchdogStop_{}_{}", pid, seq);
+    let wide = HSTRING::from(event_name.as_str());
+    let stop_handle = match unsafe { CreateEventW(None, true, false, &wide) } {
+        Ok(h) if !h.0.is_null() => h,
+        _ => return false,
+    };
+
+    let mut cmd = Command::new(exe_path);
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd.arg("--pid").arg(pid.to_string());
+    cmd.arg("--stop-event").arg(&event_name);
+    if let Some(r) = orig {
+        cmd.arg("--work-area")
+            .arg(format!("{},{},{},{}", r.left, r.top, r.right, r.bottom));
+    }
+
+    match cmd.spawn() {
+        Ok(child) => {
+            *guard = Some(WatchdogHandle {
+                child,
+                stop_event_raw: stop_handle.0 as isize,
+            });
+            true
+        }
+        Err(err) => {
+            eprintln!("Failed to spawn taskbar-watchdog.exe: {err}");
+            unsafe {
+                let _ = CloseHandle(stop_handle);
+            }
+            false
+        }
+    }
+}
+
+pub fn stop_watchdog() {
+    let taken = watchdog_state()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    let Some(mut h) = taken else {
+        return;
+    };
+    unsafe {
+        let ev = HANDLE(h.stop_event_raw as *mut c_void);
+        let _ = SetEvent(ev);
+        let _ = CloseHandle(ev);
+    }
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_millis(250) {
+        if let Ok(Some(_)) = h.child.try_wait() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = h.child.kill();
+    let _ = h.child.wait();
+}
+
+#[allow(dead_code)]
+pub fn watchdog_status() -> (bool, Option<u32>) {
+    if let Ok(mut guard) = watchdog_state().lock() {
+        if let Some(ref mut h) = *guard {
+            if matches!(h.child.try_wait(), Ok(None)) {
+                return (true, Some(h.child.id()));
+            }
+        }
+    }
+    (false, None)
+}
 
 fn saved_work_area() -> &'static Mutex<Option<RECT>> {
     SAVED_WORK_AREA.get_or_init(|| Mutex::new(None))
@@ -132,6 +276,13 @@ unsafe extern "system" fn enum_tray_windows_cb(hwnd: HWND, lparam: LPARAM) -> BO
 }
 
 pub fn set_native_taskbar_visible(visible: bool) {
+    if !visible {
+        // Launch independent watchdog BEFORE hiding native Shell_TrayWnd or changing work area
+        let _ = get_or_capture_work_area();
+        let _ = ensure_watchdog_started();
+    } else {
+        stop_watchdog();
+    }
     unsafe {
         if !visible {
             expand_work_area_to_fullscreen();
@@ -202,6 +353,7 @@ pub fn start_tray_guard() {
     std::thread::spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_millis(600));
         if NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst) {
+            let _ = ensure_watchdog_started();
             unsafe {
                 if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
                     if !primary.0.is_null() && IsWindowVisible(primary).as_bool() {

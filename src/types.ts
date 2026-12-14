@@ -10,6 +10,7 @@ export interface ThemeConfig {
   autoHide: boolean;
   showMediaControls: boolean;
   showSystemStats: boolean;
+  use24HourClock: boolean;
   excludeFromCapture: boolean;
   glassOpacity: number;
   tintColor: string;
@@ -106,6 +107,7 @@ export const DEFAULT_THEME: ThemeConfig = {
   autoHide: false,
   showMediaControls: true,
   showSystemStats: false,
+  use24HourClock: true,
   excludeFromCapture: false,
   glassOpacity: 0.08,
   tintColor: "#ffffff",

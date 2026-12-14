@@ -6,8 +6,8 @@
 - `SetWindowRgn` and `SetWindowCompositionAttribute` are intentionally avoided because on Windows 11 they break `wry`'s client-area transparency and cause DWM to paint a non-client caption bar.
 
 ## 2. Win32 Shell & Multi-Monitor Safety (`src-tauri/src/win32_shell.rs`)
-- **Primary Taskbar:** Hides `Shell_TrayWnd`, sets `ABM_SETSTATE(ABS_AUTOHIDE)`, and expands `SPI_SETWORKAREA` to the full monitor bounds in floating mode. Everything is restored on `RunEvent::Exit`.
-- **Secondary Monitor (`DISPLAY6`):** `Shell_SecondaryTrayWnd` is explicitly preserved (`SW_SHOWNOACTIVATE`) until a dedicated multi-monitor dock instance is implemented.
+- **Primary Taskbar:** Hides `Shell_TrayWnd` (`SW_HIDE`) and expands `SPI_SETWORKAREA` to the full monitor bounds in floating mode **without** calling `ABM_SETSTATE(ABS_AUTOHIDE)`, preserving the user's Windows taskbar auto-hide setting. Everything is restored via `RunEvent::Exit`, `TaskbarRestoreGuard` (`Drop`), `SetConsoleCtrlHandler`, and chained panic hook.
+- **Secondary Monitor:** `Shell_SecondaryTrayWnd` is explicitly preserved (`SW_SHOWNOACTIVATE`) until a dedicated multi-monitor dock instance is implemented.
 - **Backdrop Sampling:** Uses GDI `StretchBlt` (configurable, selected **`512×48`** production default with 64-bit FNV-1a `frame_hash`) on either the window rect (when `WDA_EXCLUDEFROMCAPTURE` is enabled) or the `14px` strip immediately above the dock (when OBS-visible `WDA_NONE` is active), feeding a single reusable WebGL 1 shader pipeline (`LiquidGlassRenderer`) with automatic Canvas 2D fallback (`LiquidBackdropCanvas`).
 
 ## 3. Hover Physics (`src/components/DockItem.tsx`)

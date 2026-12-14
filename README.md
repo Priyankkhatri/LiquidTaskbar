@@ -8,7 +8,7 @@ A custom Windows 11 **Liquid Glass** taskbar replacement built with **Tauri v2**
 - **GPU Hover Physics:** Fixed-dimension `DockItem` containers with cosine distance falloff, `1.16x` scale, `-3px` lift, and overdamped springs (`stiffness: 420, damping: 38`) for zero sibling reflow or overshoot.
 - **Win32 Shell Integration & Crash Recovery:**
   - Hides `Shell_TrayWnd` (`SW_HIDE`) and expands `WorkingArea` (`SPI_SETWORKAREA`) **without** calling `ABM_SETSTATE` (preserves user auto-hide preference).
-  - Out-of-process `taskbar-watchdog.exe` (`src-tauri/src/bin/taskbar_watchdog.rs`) monitors the main process handle via `OpenProcess(PROCESS_SYNCHRONIZE)` + `WaitForMultipleObjects` and automatically restores `Shell_TrayWnd` and `SPI_SETWORKAREA` even on `TerminateProcess` or Task Manager End Task (see [docs/WATCHDOG_ARCHITECTURE.md](docs/WATCHDOG_ARCHITECTURE.md)).
+  - Out-of-process `taskbar-watchdog.exe` (`src-tauri/src/bin/taskbar_watchdog.rs`) receives an inherited `PROCESS_SYNCHRONIZE` kernel handle (`--parent-handle`) + `--pid` fallback via `WaitForMultipleObjects` and automatically restores `Shell_TrayWnd` and `SPI_SETWORKAREA` even on `TerminateProcess`, `taskkill /F`, Task Manager End Task, or panic unwind (see [docs/WATCHDOG_ARCHITECTURE.md](docs/WATCHDOG_ARCHITECTURE.md)).
   - Preserves `Shell_SecondaryTrayWnd` on secondary monitors.
   - Supports both **Floating Pill** and **Docked AppBar** (`SHAppBarMessage`) modes on **Bottom** or **Top** edge.
   - **Fullscreen Auto-Hide** (`is_foreground_fullscreen`) and **Auto-Hide Dock** with 4px bottom-edge peek and Rust edge-triggered wake (`dock-env-refresh`).

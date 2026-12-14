@@ -242,10 +242,14 @@ export default function App() {
     pollSystem();
     const wId = setInterval(pollEnv, 450);
     const sId = setInterval(pollSystem, 2500);
+    const unlistenWakePromise = listen("dock-env-refresh", () => {
+      if (active) pollEnv();
+    });
     return () => {
       active = false;
       clearInterval(wId);
       clearInterval(sId);
+      unlistenWakePromise.then((u) => u()).catch(() => {});
     };
   }, []);
 

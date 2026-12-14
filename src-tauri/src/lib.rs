@@ -4,8 +4,9 @@ mod win32_system;
 mod win32_windows;
 
 use serde::Serialize;
-use tauri::{Manager, RunEvent};
+use tauri::{Emitter, Manager, RunEvent};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -243,6 +244,27 @@ pub fn run() {
                 win32_shell::apply_toolwindow_style(hwnd);
                 win32_shell::set_native_taskbar_visible(false);
                 win32_shell::start_tray_guard();
+                // Edge-triggered wake for hidden WebView2: Chromium throttles JS setInterval
+                // after ShowWindow(SW_HIDE) during fullscreen or auto-hide, so push an explicit
+                // refresh event whenever fullscreen exits or the cursor reaches the bottom edge.
+                let wake_handle = app.handle().clone();
+                let wake_hwnd_raw = hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    let mut was_fs = false;
+                    let mut was_bottom = false;
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(280));
+                        let wake_hwnd = HWND(wake_hwnd_raw as *mut _);
+                        let is_vis = unsafe { IsWindowVisible(wake_hwnd).as_bool() };
+                        let now_fs = win32_windows::is_foreground_fullscreen(wake_hwnd);
+                        let now_bottom = win32_shell::is_cursor_at_bottom_edge(wake_hwnd);
+                        if !is_vis && ((was_fs && !now_fs) || (!was_bottom && now_bottom)) {
+                            let _ = wake_handle.emit("dock-env-refresh", ());
+                        }
+                        was_fs = now_fs;
+                        was_bottom = now_bottom;
+                    }
+                });
                 #[cfg(debug_assertions)]
                 win32_shell::start_debug_capture_bridge(hwnd.0 as isize, app.handle().clone());
                 win32_shell::position_dock(hwnd, "floating", "bottom", 760, 62, 62, 10);

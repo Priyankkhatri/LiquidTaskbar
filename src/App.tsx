@@ -8,12 +8,12 @@ import { DockContextMenu } from "./components/DockContextMenu";
 import { DockItem } from "./components/DockItem";
 import { LiquidBackdropCanvas } from "./components/LiquidBackdropCanvas";
 import { LiquidGlassFilter } from "./components/LiquidGlassFilter";
-import { LiquidGlassSurface, WebglSurfaceStats } from "./components/LiquidGlassSurface";
+import { getWebglLifecycleSnapshot, LiquidGlassSurface, WebglSurfaceStats } from "./components/LiquidGlassSurface";
 import { MediaControls } from "./components/MediaControls";
 import { MemoryMetrics, SystemStatus, SystemTrayCluster } from "./components/SystemTrayCluster";
 import { usePersistentState } from "./hooks/usePersistentState";
 import { useSystemClock } from "./hooks/useSystemClock";
-import { DEFAULT_THEME, DockAppItem, GlassRendererMode, PinnedApp, ThemeConfig } from "./types";
+import { BlurMode, DEFAULT_THEME, DockAppItem, GlassRendererMode, PinnedApp, ThemeConfig } from "./types";
 import { hexToRgb } from "./utils/color";
 
 const STORAGE_KEY = "liquid_taskbar_theme_v7";
@@ -55,22 +55,61 @@ export default function App() {
   const [spotX, setSpotX] = useState(50);
   const [rendererMode, setRendererMode] = useState<GlassRendererMode>("webgl");
   const [webglFallback, setWebglFallback] = useState(false);
+  const [webglContextLost, setWebglContextLost] = useState(false);
+  const [qaVeilOverride, setQaVeilOverride] = useState<number | null>(null);
+  const [qaBlurOverride, setQaBlurOverride] = useState<BlurMode | null>(null);
+  const [qaForceInitFail, setQaForceInitFail] = useState(false);
+  const [qaForceShowDock, setQaForceShowDock] = useState<boolean | null>(null);
   const lastMetricWriteRef = useRef(0);
 
-  const effectiveRenderer: GlassRendererMode = webglFallback ? "canvas" : rendererMode;
+  const effectiveRenderer: GlassRendererMode =
+    webglFallback || webglContextLost ? "canvas" : rendererMode;
+  const effectiveRendererRef = useRef<GlassRendererMode>(effectiveRenderer);
+  effectiveRendererRef.current = effectiveRenderer;
+
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    const qaApi = (window as unknown as Record<string, { getState?: () => unknown }>).__LIQUID_WEBGL_QA__;
+    invoke("debug_write_qa_metrics", {
+      json: JSON.stringify({
+        mode: effectiveRenderer,
+        webglFallback,
+        webglContextLost,
+        lifecycle: qaApi?.getState?.() ?? getWebglLifecycleSnapshot(),
+        ts: Date.now(),
+      }),
+    }).catch(() => {});
+  }, [effectiveRenderer, webglFallback, webglContextLost]);
 
   const handleWebglFallback = useCallback((reason: string) => {
     console.warn("LiquidGlassSurface fallback to Canvas:", reason);
     setWebglFallback(true);
   }, []);
 
+  const handleWebglContextLost = useCallback(() => {
+    console.warn("LiquidGlassSurface context lost — activating temporary Canvas fallback");
+    setWebglContextLost(true);
+  }, []);
+
+  const handleWebglContextRestored = useCallback(() => {
+    console.info("LiquidGlassSurface context restored — resuming WebGL shader");
+    setWebglContextLost(false);
+    setWebglFallback(false);
+  }, []);
+
   const handleRenderStats = useCallback((stats: WebglSurfaceStats) => {
-    if (!import.meta.env.DEV) return;
+    if (!import.meta.env.DEV || effectiveRendererRef.current !== "webgl") return;
     const now = performance.now();
     if (now - lastMetricWriteRef.current < 450) return;
     lastMetricWriteRef.current = now;
+    const qaApi = (window as unknown as Record<string, { getState?: () => unknown }>).__LIQUID_WEBGL_QA__;
     invoke("debug_write_qa_metrics", {
-      json: JSON.stringify({ ...stats, mode: "webgl", ts: Date.now() }),
+      json: JSON.stringify({
+        ...stats,
+        mode: effectiveRendererRef.current,
+        lifecycle: qaApi?.getState?.() ?? getWebglLifecycleSnapshot(),
+        ts: Date.now(),
+      }),
     }).catch(() => {});
   }, []);
 
@@ -93,14 +132,58 @@ export default function App() {
           mode?: GlassRendererMode;
           width?: number;
           height?: number;
+          veilAlphaOverride?: number | null;
+          blurModeOverride?: BlurMode | null;
+          simulateContextLoss?: "lose" | "restore" | null;
+          simulateInitFail?: boolean | null;
+          forceShowDock?: boolean | null;
+          themePatch?: Partial<ThemeConfig>;
         };
         if (msg.width && msg.height) {
           invoke("set_backdrop_resolution", { width: msg.width, height: msg.height }).catch(() => {});
         }
+        if ("veilAlphaOverride" in msg) {
+          setQaVeilOverride(msg.veilAlphaOverride ?? null);
+        }
+        if ("blurModeOverride" in msg) {
+          setQaBlurOverride(msg.blurModeOverride ?? null);
+        }
+        if ("forceShowDock" in msg) {
+          setQaForceShowDock(msg.forceShowDock ?? null);
+        }
+        if (msg.themePatch) {
+          updateTheme(msg.themePatch);
+        }
+        if ("simulateInitFail" in msg) {
+          const fail = Boolean(msg.simulateInitFail);
+          setQaForceInitFail(fail);
+          if (!fail) setWebglFallback(false);
+        }
+        if (msg.simulateContextLoss === "lose" || msg.simulateContextLoss === "restore") {
+          const qaApi = (window as unknown as Record<string, {
+            loseContext?: () => void;
+            restoreContext?: () => void;
+            getState?: () => unknown;
+          }>).__LIQUID_WEBGL_QA__;
+          if (msg.simulateContextLoss === "lose") qaApi?.loseContext?.();
+          else qaApi?.restoreContext?.();
+        }
         if (msg.mode === "canvas" || msg.mode === "webgl") {
           setWebglFallback(false);
+          setWebglContextLost(false);
           setRendererMode(msg.mode);
         }
+        const qaApi = (window as unknown as Record<string, { getState?: () => unknown }>).__LIQUID_WEBGL_QA__;
+        setTimeout(() => {
+          const snap = qaApi?.getState?.() ?? { ...getWebglLifecycleSnapshot(), contextLost: false };
+          invoke("debug_write_qa_metrics", {
+            json: JSON.stringify({
+              mode: msg.simulateInitFail ? "canvas" : (msg.mode ?? effectiveRenderer),
+              lifecycle: snap,
+              ts: Date.now(),
+            }),
+          }).catch(() => {});
+        }, 160);
       } catch {
         // Ignore malformed debug control payload
       }
@@ -162,6 +245,7 @@ export default function App() {
   }, []);
 
   const shouldShowDock = useMemo(() => {
+    if (import.meta.env.DEV && qaForceShowDock !== null) return qaForceShowDock;
     if (customizerOpen || ctxMenu) return true;
     if (theme.hideOnFullscreen && isFullscreen) {
       return cursorAtBottom || isHoveringDock;
@@ -171,6 +255,7 @@ export default function App() {
     }
     return true;
   }, [
+    qaForceShowDock,
     customizerOpen,
     ctxMenu,
     theme.hideOnFullscreen,
@@ -390,17 +475,24 @@ export default function App() {
           damping: theme.springDamping,
         }}
       >
-        {effectiveRenderer === "webgl" ? (
+        {rendererMode === "webgl" && !webglFallback && (
           <LiquidGlassSurface
             active={shouldShowDock}
             theme={theme}
             pointerNormX={(spotX - 50) / 50}
+            veilAlphaOverride={import.meta.env.DEV ? qaVeilOverride : null}
+            blurModeOverride={import.meta.env.DEV ? qaBlurOverride : null}
+            contextLostHidden={webglContextLost}
+            forceInitFailure={import.meta.env.DEV ? qaForceInitFail : false}
             onLumaFlip={handleLumaFlip}
             onSampleTiming={customizerOpen || import.meta.env.DEV ? setCaptureUs : undefined}
             onRenderStats={import.meta.env.DEV ? handleRenderStats : undefined}
+            onContextLost={handleWebglContextLost}
+            onContextRestored={handleWebglContextRestored}
             onFallback={handleWebglFallback}
           />
-        ) : (
+        )}
+        {effectiveRenderer === "canvas" && (
           <LiquidBackdropCanvas
             active={shouldShowDock}
             refractionStrength={theme.refractionStrength}

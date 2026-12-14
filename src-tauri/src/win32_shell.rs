@@ -1,6 +1,6 @@
 use serde::Serialize;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
@@ -10,10 +10,13 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HDC, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTOPRIMARY, SRCCOPY,
 };
+use windows::Win32::System::Console::{
+    SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
-    SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
-    ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
+    SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
+    ABM_SETPOS, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetCursorPos, GetWindowLongW, GetWindowRect,
@@ -48,6 +51,8 @@ pub fn is_cursor_at_bottom_edge(hwnd: HWND) -> bool {
 static APPBAR_REGISTERED: AtomicBool = AtomicBool::new(false);
 static NATIVE_TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static EXCLUDE_FROM_CAPTURE: AtomicBool = AtomicBool::new(false);
+static MAIN_DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
+static RECOVERY_INSTALLED: AtomicBool = AtomicBool::new(false);
 static SAVED_WORK_AREA: OnceLock<Mutex<Option<RECT>>> = OnceLock::new();
 
 fn saved_work_area() -> &'static Mutex<Option<RECT>> {
@@ -99,19 +104,14 @@ fn restore_work_area() {
     }
 }
 
-fn set_shell_tray_autohide(autohide: bool) {
+#[allow(dead_code)]
+pub fn get_shell_tray_state() -> usize {
     unsafe {
-        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
-            if !primary.0.is_null() {
-                let mut abd = APPBARDATA {
-                    cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                    hWnd: primary,
-                    lParam: LPARAM(if autohide { ABS_AUTOHIDE as isize } else { 0 }),
-                    ..Default::default()
-                };
-                SHAppBarMessage(ABM_SETSTATE, &mut abd);
-            }
-        }
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            ..Default::default()
+        };
+        SHAppBarMessage(ABM_GETSTATE, &mut abd) as usize
     }
 }
 
@@ -121,7 +121,7 @@ unsafe extern "system" fn enum_tray_windows_cb(hwnd: HWND, lparam: LPARAM) -> BO
     let len = GetClassNameW(hwnd, &mut class_buf);
     if len > 0 {
         let name = String::from_utf16_lossy(&class_buf[..len as usize]);
-        // Only hide/show the primary taskbar; keep Shell_SecondaryTrayWnd visible on DISPLAY6
+        // Only hide/show the primary taskbar; keep Shell_SecondaryTrayWnd visible on secondary monitors
         if name == "Shell_TrayWnd" {
             let _ = ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
         } else if name == "Shell_SecondaryTrayWnd" {
@@ -134,7 +134,6 @@ unsafe extern "system" fn enum_tray_windows_cb(hwnd: HWND, lparam: LPARAM) -> BO
 pub fn set_native_taskbar_visible(visible: bool) {
     unsafe {
         if !visible {
-            set_shell_tray_autohide(true);
             expand_work_area_to_fullscreen();
         }
         let _ = EnumWindows(Some(enum_tray_windows_cb), LPARAM(if visible { 1 } else { 0 }));
@@ -144,11 +143,48 @@ pub fn set_native_taskbar_visible(visible: bool) {
             }
         }
         if visible {
-            set_shell_tray_autohide(false);
             restore_work_area();
         }
     }
     NATIVE_TASKBAR_HIDDEN.store(!visible, Ordering::SeqCst);
+}
+
+pub fn restore_shell_on_termination() {
+    let hwnd_val = MAIN_DOCK_HWND.load(Ordering::SeqCst);
+    if hwnd_val != 0 {
+        unregister_appbar(HWND(hwnd_val as *mut c_void));
+    }
+    set_native_taskbar_visible(true);
+}
+
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
+    if matches!(ctrl_type, CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT) {
+        restore_shell_on_termination();
+    }
+    BOOL(0)
+}
+
+pub fn install_taskbar_recovery_hooks(dock_hwnd: HWND) {
+    MAIN_DOCK_HWND.store(dock_hwnd.0 as isize, Ordering::SeqCst);
+    if RECOVERY_INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
+    }
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_shell_on_termination();
+        prev_hook(info);
+    }));
+}
+
+pub struct TaskbarRestoreGuard;
+
+impl Drop for TaskbarRestoreGuard {
+    fn drop(&mut self) {
+        restore_shell_on_termination();
+    }
 }
 
 pub fn is_native_taskbar_hidden() -> bool {
@@ -379,6 +415,18 @@ mod tests {
     #[test]
     fn tray_hidden_flag_starts_false_or_matches_state() {
         let _ = is_native_taskbar_hidden();
+    }
+
+    #[test]
+    fn native_taskbar_visibility_preserves_windows_autohide_state() {
+        let state_before = get_shell_tray_state();
+        let was_hidden = is_native_taskbar_hidden();
+        set_native_taskbar_visible(false);
+        let state_while_hidden = get_shell_tray_state();
+        set_native_taskbar_visible(!was_hidden);
+        let state_after = get_shell_tray_state();
+        assert_eq!(state_before, state_while_hidden, "hiding primary taskbar must not mutate ABM_SETSTATE");
+        assert_eq!(state_before, state_after, "restoring taskbar must preserve original user auto-hide bit");
     }
 
     #[test]

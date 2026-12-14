@@ -15,6 +15,7 @@ interface Props {
   refractionStrength: number;
   glassOpacity: number;
   borderRadius: number;
+  isLightBackdrop: boolean;
   onLumaFlip: (isLightBackdrop: boolean) => void;
   onSampleTiming?: (captureUs: number) => void;
 }
@@ -24,6 +25,7 @@ export function LiquidBackdropCanvas({
   refractionStrength,
   glassOpacity,
   borderRadius,
+  isLightBackdrop,
   onLumaFlip,
   onSampleTiming,
 }: Props) {
@@ -31,7 +33,8 @@ export function LiquidBackdropCanvas({
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
   const lutRef = useRef<{ w: number; h: number; strength: number; lut: Int32Array } | null>(null);
   const warpedBufRef = useRef<Uint8ClampedArray<ArrayBuffer> | null>(null);
-  const isLightRef = useRef(false);
+  const isLightRef = useRef(isLightBackdrop);
+  isLightRef.current = isLightBackdrop;
 
   useEffect(() => {
     if (!active) return;

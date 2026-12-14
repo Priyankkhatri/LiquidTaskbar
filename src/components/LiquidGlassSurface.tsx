@@ -30,6 +30,7 @@ interface Props {
   blurModeOverride?: BlurMode | null;
   contextLostHidden?: boolean;
   forceInitFailure?: boolean;
+  isLightBackdrop?: boolean;
   onLumaFlip: (isLightBackdrop: boolean) => void;
   onSampleTiming?: (captureUs: number) => void;
   onRenderStats?: (stats: WebglSurfaceStats) => void;
@@ -73,6 +74,7 @@ export function LiquidGlassSurface({
   blurModeOverride,
   contextLostHidden = false,
   forceInitFailure = false,
+  isLightBackdrop = false,
   onLumaFlip,
   onSampleTiming,
   onRenderStats,
@@ -83,7 +85,8 @@ export function LiquidGlassSurface({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rendererRef = useRef<LiquidGlassRenderer | null>(null);
   const rgbaBufRef = useRef<Uint8Array | null>(null);
-  const isLightRef = useRef(false);
+  const isLightRef = useRef(isLightBackdrop);
+  isLightRef.current = isLightBackdrop;
   const activeRef = useRef(active);
   const themeRef = useRef(theme);
   const pointerRef = useRef(pointerNormX);

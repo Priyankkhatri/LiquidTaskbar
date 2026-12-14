@@ -1,12 +1,14 @@
 import { useState } from "react";
 import { motion } from "framer-motion";
 import { Check, Copy, RotateCcw, X } from "lucide-react";
-import { DEFAULT_THEME, DockEdge, DockMode, THEME_PRESETS, ThemeConfig } from "../types";
+import { DEFAULT_THEME, DockEdge, DockMode, GlassRendererMode, THEME_PRESETS, ThemeConfig } from "../types";
 
 interface Props {
   theme: ThemeConfig;
   runAtStartup: boolean;
   captureUs: number | null;
+  rendererMode?: GlassRendererMode;
+  onRendererModeChange?: (mode: GlassRendererMode) => void;
   onToggleStartup: (enable: boolean) => void;
   onChange: (patch: Partial<ThemeConfig>) => void;
   onClose: () => void;
@@ -16,6 +18,8 @@ export function CustomizerPanel({
   theme,
   runAtStartup,
   captureUs,
+  rendererMode,
+  onRendererModeChange,
   onToggleStartup,
   onChange,
   onClose,
@@ -193,6 +197,19 @@ export function CustomizerPanel({
             <option value="top">Top</option>
           </select>
         </div>
+
+        {import.meta.env.DEV && rendererMode && onRendererModeChange && (
+          <div className="control-row">
+            <span>Renderer (Dev)</span>
+            <select
+              value={rendererMode}
+              onChange={(e) => onRendererModeChange(e.target.value as GlassRendererMode)}
+            >
+              <option value="webgl">WebGL Shader</option>
+              <option value="canvas">Canvas 2D LUT</option>
+            </select>
+          </div>
+        )}
 
         <div className="control-row">
           <span>Tint & Accent</span>

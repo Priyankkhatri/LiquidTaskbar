@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { buildLensLut } from "../utils/lensLut";
 
 interface BackdropSample {
   width: number;
@@ -28,6 +29,8 @@ export function LiquidBackdropCanvas({
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
+  const lutRef = useRef<{ w: number; h: number; strength: number; lut: Int32Array } | null>(null);
+  const warpedBufRef = useRef<Uint8ClampedArray<ArrayBuffer> | null>(null);
   const isLightRef = useRef(false);
 
   useEffect(() => {
@@ -53,9 +56,41 @@ export function LiquidBackdropCanvas({
           }
 
           const bin = atob(sample.rgbaBase64);
-          const bytes = new Uint8ClampedArray(bin.length);
+          const srcBytes = new Uint8ClampedArray(bin.length);
           for (let i = 0; i < bin.length; i++) {
-            bytes[i] = bin.charCodeAt(i);
+            srcBytes[i] = bin.charCodeAt(i);
+          }
+
+          // Precompute 256x24 UV refraction LUT once per dimension/strength change
+          if (
+            refractionStrength > 0 &&
+            (!lutRef.current ||
+              lutRef.current.w !== sample.width ||
+              lutRef.current.h !== sample.height ||
+              lutRef.current.strength !== refractionStrength)
+          ) {
+            lutRef.current = {
+              w: sample.width,
+              h: sample.height,
+              strength: refractionStrength,
+              lut: buildLensLut(sample.width, sample.height, refractionStrength),
+            };
+          }
+
+          let displayBytes: Uint8ClampedArray<ArrayBuffer> = srcBytes;
+          if (refractionStrength > 0 && lutRef.current) {
+            const needed = srcBytes.length;
+            if (!warpedBufRef.current || warpedBufRef.current.length !== needed) {
+              warpedBufRef.current = new Uint8ClampedArray(new ArrayBuffer(needed));
+            }
+            const dst = warpedBufRef.current;
+            const lut = lutRef.current.lut;
+            const src32 = new Uint32Array(srcBytes.buffer);
+            const dst32 = new Uint32Array(dst.buffer);
+            for (let i = 0; i < lut.length; i++) {
+              dst32[i] = src32[lut[i]];
+            }
+            displayBytes = dst;
           }
 
           const off = offscreenRef.current;
@@ -65,7 +100,11 @@ export function LiquidBackdropCanvas({
           }
           const offCtx = off.getContext("2d");
           if (!offCtx) return;
-          offCtx.putImageData(new ImageData(bytes, sample.width, sample.height), 0, 0);
+          offCtx.putImageData(
+            new ImageData(displayBytes, sample.width, sample.height),
+            0,
+            0
+          );
 
           const canvas = canvasRef.current;
           const cw = canvas.clientWidth || 720;
@@ -80,60 +119,37 @@ export function LiquidBackdropCanvas({
           ctx.save();
           ctx.clearRect(0, 0, cw, ch);
 
-          // 1. Opaque blurred core suppresses sharp unblurred background text while transmitting color
+          // 1. Opaque blurred core suppresses sharp background text while transmitting color
           ctx.globalAlpha = 1.0;
           ctx.fillStyle = isLightRef.current ? "rgba(244, 247, 251, 0.92)" : "rgba(10, 13, 18, 0.92)";
           ctx.fillRect(0, 0, cw, ch);
           ctx.filter = "blur(18px) saturate(142%)";
-          ctx.drawImage(off, -24, -8, cw + 48, ch + 16);
+          ctx.drawImage(off, -18, -6, cw + 36, ch + 12);
 
-          // 2. Spatially varying meniscus refraction along curved perimeter
+          // 2. Crisp meniscus edge bands sample the UV-warped edge pixels
           if (refractionStrength > 0) {
             const strengthNorm = Math.min(1, refractionStrength / 10);
             const bands = [
-              { h: 10, padX: 16, blur: 6.5, alpha: 0.24 * strengthNorm, bright: 1.03 },
-              { h: 6, padX: 28, blur: 3.5, alpha: 0.34 * strengthNorm, bright: 1.07 },
-              { h: 3, padX: 40, blur: 2.0, alpha: 0.44 * strengthNorm, bright: 1.11 },
+              { h: 10, blur: 6.0, alpha: 0.28 * strengthNorm, bright: 1.03 },
+              { h: 5, blur: 2.5, alpha: 0.42 * strengthNorm, bright: 1.09 },
             ];
-
             for (const b of bands) {
               const srcSlice = Math.max(3, Math.round((b.h / ch) * sample.height));
               ctx.filter = `blur(${b.blur}px) saturate(155%) brightness(${b.bright})`;
               ctx.globalAlpha = b.alpha;
-
-              // Top curved meniscus
-              ctx.drawImage(off, 0, 0, sample.width, srcSlice, -b.padX, 0, cw + b.padX * 2, b.h);
-              // Bottom curved meniscus
+              ctx.drawImage(off, 0, 0, sample.width, srcSlice, 0, 0, cw, b.h);
               ctx.drawImage(
                 off,
                 0,
                 Math.max(0, sample.height - srcSlice),
                 sample.width,
                 srcSlice,
-                -b.padX,
+                0,
                 ch - b.h,
-                cw + b.padX * 2,
+                cw,
                 b.h
               );
             }
-
-            // Left & right pill end-cap lensing
-            const capW = Math.min(28, Math.round(borderRadius * 0.9));
-            const srcCapW = Math.max(6, Math.round((capW / cw) * sample.width));
-            ctx.filter = "blur(4px) saturate(155%) brightness(1.06)";
-            ctx.globalAlpha = 0.32 * strengthNorm;
-            ctx.drawImage(off, 0, 0, srcCapW, sample.height, 0, -4, capW, ch + 8);
-            ctx.drawImage(
-              off,
-              Math.max(0, sample.width - srcCapW),
-              0,
-              srcCapW,
-              sample.height,
-              cw - capW,
-              -4,
-              capW,
-              ch + 8
-            );
           }
 
           ctx.restore();

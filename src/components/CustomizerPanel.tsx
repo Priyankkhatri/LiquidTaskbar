@@ -149,6 +149,24 @@ export function CustomizerPanel({
           />
         </label>
 
+        <label className="control-toggle">
+          <span>Task View Button</span>
+          <input
+            type="checkbox"
+            checked={theme.showTaskView}
+            onChange={(e) => onChange({ showTaskView: e.target.checked })}
+          />
+        </label>
+
+        <label className="control-toggle">
+          <span>Show Date</span>
+          <input
+            type="checkbox"
+            checked={theme.showDate}
+            onChange={(e) => onChange({ showDate: e.target.checked })}
+          />
+        </label>
+
         <div className="control-row">
           <span>Dock Mode</span>
           <select

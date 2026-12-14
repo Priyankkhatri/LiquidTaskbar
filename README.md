@@ -32,8 +32,14 @@ A custom Windows 11 **Liquid Glass** taskbar replacement built with **Tauri v2**
 # Launch dev mode (uses D:\DevTools Rust GNU + MinGW toolchain)
 .\start-dev.ps1
 
-# Build standalone release executables (liquid-taskbar.exe + taskbar-watchdog.exe)
+# Build standalone release executables & portable package (dist-package\LiquidTaskbar-win64 + .zip)
 .\build-release.ps1
+
+# Stage portable package only (after cargo build --release --bins)
+.\scripts\package-portable.ps1
+
+# Verify packaged portable distribution smoke + fail-closed recovery
+powershell -ExecutionPolicy Bypass -File .\scripts\qa\smoke-release.ps1
 
 # Run full automated frontend + shader + migration checks
 npm run check

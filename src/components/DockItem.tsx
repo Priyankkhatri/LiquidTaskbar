@@ -67,6 +67,12 @@ export function DockItem({ item, mouseX, theme, onClick, onContextMenu }: DockIt
         }}
         whileTap={{ scale: 0.92 }}
         onClick={() => onClick(item)}
+        onAuxClick={(e) => {
+          if (e.button === 1 && item.hwnd) {
+            e.preventDefault();
+            onContextMenu?.(e, item);
+          }
+        }}
         onContextMenu={(e) => {
           if (onContextMenu) {
             e.preventDefault();

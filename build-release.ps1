@@ -7,7 +7,7 @@ npm run build
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Set-Location "D:\LiquidTaskbar\src-tauri"
-cargo build --release
+cargo build --release --bins
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "Release binary ready at: D:\LiquidTaskbar\src-tauri\target\release\liquid-taskbar.exe"
+Write-Host "Release binaries ready at: D:\LiquidTaskbar\src-tauri\target\release\liquid-taskbar.exe & taskbar-watchdog.exe"

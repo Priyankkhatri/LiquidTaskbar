@@ -126,6 +126,11 @@ fn open_search() {
 }
 
 #[tauri::command]
+fn open_task_view() {
+    win32_system::open_task_view();
+}
+
+#[tauri::command]
 fn show_desktop() {
     win32_system::show_desktop();
 }
@@ -193,6 +198,7 @@ pub fn run() {
             open_quick_settings,
             open_notifications,
             open_search,
+            open_task_view,
             show_desktop,
             media_control,
             get_backdrop_sample,

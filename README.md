@@ -4,7 +4,7 @@ A custom Windows 11 **Liquid Glass** taskbar replacement built with **Tauri v2**
 
 ## Features
 
-- **Real Desktop Backdrop Sampling:** Samples the desktop pixels directly behind/above the dock via GDI `StretchBlt` and renders a blurred, edge-refracted optical glass layer with adaptive light/dark ink (`avgLuma` hysteresis).
+- **Real Desktop Backdrop Sampling:** Samples a `256×24` desktop strip via GDI `StretchBlt` and renders an `18px`-diffused core with 3-band curved meniscus edge lensing and adaptive light/dark ink (`avgLuma` hysteresis).
 - **GPU Hover Physics:** Fixed-dimension `DockItem` containers with cosine distance falloff, `1.16x` scale, `-3px` lift, and overdamped springs (`stiffness: 420, damping: 38`) for zero sibling reflow or overshoot.
 - **Win32 Shell Integration:**
   - Hides `Shell_TrayWnd` and releases `WorkingArea` (`ABM_SETSTATE` + `SPI_SETWORKAREA`), restoring everything cleanly on exit.

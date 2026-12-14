@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { motion } from "framer-motion";
 import { Check, Copy, RotateCcw, X } from "lucide-react";
-import { DEFAULT_THEME, DockMode, THEME_PRESETS, ThemeConfig } from "../types";
+import { DEFAULT_THEME, DockEdge, DockMode, THEME_PRESETS, ThemeConfig } from "../types";
 
 interface Props {
   theme: ThemeConfig;
@@ -157,6 +157,17 @@ export function CustomizerPanel({
           >
             <option value="floating">Floating Pill</option>
             <option value="appbar">Docked AppBar</option>
+          </select>
+        </div>
+
+        <div className="control-row">
+          <span>Dock Edge</span>
+          <select
+            value={theme.dockEdge}
+            onChange={(e) => onChange({ dockEdge: e.target.value as DockEdge })}
+          >
+            <option value="bottom">Bottom</option>
+            <option value="top">Top</option>
           </select>
         </div>
 

@@ -103,6 +103,8 @@ export const THEME_PRESETS: Record<string, Partial<ThemeConfig>> = {
   },
 };
 
+export const PRESET_NAMES = Object.keys(THEME_PRESETS) as ThemePresetName[];
+
 export const DEFAULT_THEME: ThemeConfig = {
   presetName: "Clear Glass",
   dockMode: "floating",

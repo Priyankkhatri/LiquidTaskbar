@@ -200,11 +200,24 @@ pub fn set_exclude_from_capture(hwnd: HWND, exclude: bool) {
 }
 
 #[cfg(debug_assertions)]
+static DEBUG_FREEZE_MODE: AtomicBool = AtomicBool::new(false);
+#[cfg(debug_assertions)]
+static DEBUG_FROZEN_SAMPLE: OnceLock<Mutex<Option<BackdropSample>>> = OnceLock::new();
+
+#[cfg(debug_assertions)]
+fn debug_frozen_sample() -> &'static Mutex<Option<BackdropSample>> {
+    DEBUG_FROZEN_SAMPLE.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(debug_assertions)]
 pub fn start_debug_capture_bridge(hwnd_val: isize) {
     std::thread::spawn(move || {
         let hwnd = HWND(hwnd_val as *mut c_void);
         let req = std::path::Path::new(r"D:\LiquidTaskbar\artifacts\hover-tests\.capture_req");
         let ready = std::path::Path::new(r"D:\LiquidTaskbar\artifacts\hover-tests\.capture_ready");
+        let qa_phase = std::path::Path::new(r"D:\LiquidTaskbar\artifacts\hover-tests\.qa_phase");
+        let qa_ready = std::path::Path::new(r"D:\LiquidTaskbar\artifacts\hover-tests\.qa_ready");
+        let qa_raw = std::path::Path::new(r"D:\LiquidTaskbar\artifacts\hover-tests\.qa_raw_path");
         loop {
             std::thread::sleep(std::time::Duration::from_millis(12));
             if req.exists() {
@@ -216,10 +229,74 @@ pub fn start_debug_capture_bridge(hwnd_val: isize) {
                 while req.exists() && start.elapsed() < std::time::Duration::from_millis(3500) {
                     std::thread::sleep(std::time::Duration::from_millis(12));
                 }
+                let restore = if EXCLUDE_FROM_CAPTURE.load(Ordering::SeqCst) {
+                    WDA_EXCLUDEFROMCAPTURE
+                } else {
+                    WDA_NONE
+                };
                 unsafe {
-                    let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                    let _ = SetWindowDisplayAffinity(hwnd, restore);
                 }
                 let _ = std::fs::remove_file(ready);
+            }
+
+            if qa_phase.exists() {
+                let prev_exclude = EXCLUDE_FROM_CAPTURE.load(Ordering::SeqCst);
+                let start = std::time::Instant::now();
+                let mut froze = false;
+                while qa_phase.exists() && start.elapsed() < std::time::Duration::from_millis(4500) {
+                    let phase = std::fs::read_to_string(qa_phase).unwrap_or_default();
+                    let p = phase.trim();
+                    if p == "freeze" && !froze {
+                        // Phase A: Enable WDA_EXCLUDEFROMCAPTURE, capture genuine pixels behind dock, freeze
+                        EXCLUDE_FROM_CAPTURE.store(true, Ordering::SeqCst);
+                        unsafe {
+                            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        DEBUG_FREEZE_MODE.store(false, Ordering::SeqCst);
+                        if let Some((sample, raw_rgba)) = capture_dock_backdrop_raw(hwnd) {
+                            if let Ok(raw_path) = std::fs::read_to_string(qa_raw) {
+                                let rp = raw_path.trim();
+                                if !rp.is_empty() {
+                                    let _ = crate::win32_windows::save_rgba_png(
+                                        rp,
+                                        sample.width,
+                                        sample.height,
+                                        &raw_rgba,
+                                    );
+                                }
+                            }
+                            if let Ok(mut g) = debug_frozen_sample().lock() {
+                                *g = Some(sample);
+                            }
+                            DEBUG_FREEZE_MODE.store(true, Ordering::SeqCst);
+                        }
+                        froze = true;
+                        let _ = std::fs::write(qa_ready, "frozen");
+                    } else if p == "reveal" {
+                        // Phase B: Reveal dock to screenshot capture while frozen texture remains intact
+                        unsafe {
+                            let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                        let _ = std::fs::write(qa_ready, "revealed");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                // Guaranteed cleanup & restoration
+                DEBUG_FREEZE_MODE.store(false, Ordering::SeqCst);
+                if let Ok(mut g) = debug_frozen_sample().lock() {
+                    *g = None;
+                }
+                EXCLUDE_FROM_CAPTURE.store(prev_exclude, Ordering::SeqCst);
+                unsafe {
+                    let _ = SetWindowDisplayAffinity(
+                        hwnd,
+                        if prev_exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE },
+                    );
+                }
+                let _ = std::fs::remove_file(qa_ready);
             }
         }
     });
@@ -312,7 +389,7 @@ mod tests {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct BackdropSample {
     pub width: u32,
@@ -323,6 +400,18 @@ pub struct BackdropSample {
 }
 
 pub fn capture_dock_backdrop(hwnd: HWND) -> Option<BackdropSample> {
+    #[cfg(debug_assertions)]
+    if DEBUG_FREEZE_MODE.load(Ordering::SeqCst) {
+        if let Ok(g) = debug_frozen_sample().lock() {
+            if let Some(ref s) = *g {
+                return Some(s.clone());
+            }
+        }
+    }
+    capture_dock_backdrop_raw(hwnd).map(|(s, _)| s)
+}
+
+fn capture_dock_backdrop_raw(hwnd: HWND) -> Option<(BackdropSample, Vec<u8>)> {
     let t0 = std::time::Instant::now();
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
@@ -417,13 +506,14 @@ pub fn capture_dock_backdrop(hwnd: HWND) -> Option<BackdropSample> {
             luma_sum += (0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64) / 255.0;
         }
 
-        Some(BackdropSample {
+        let sample = BackdropSample {
             width: dst_w as u32,
             height: dst_h as u32,
             avg_luma: (luma_sum / px_count) as f32,
             capture_us: t0.elapsed().as_micros() as u64,
             rgba_base64: crate::utils::encode_base64(&rgba),
-        })
+        };
+        Some((sample, rgba))
     }
 }
 

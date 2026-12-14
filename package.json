@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "typecheck": "tsc --noEmit",
-    "check": "tsc --noEmit && vite build",
+    "test:lut": "node scripts/qa/test-lens-lut.mjs",
+    "check": "tsc --noEmit && vite build && npm run test:lut",
     "tauri": "tauri"
   },
   "keywords": [],

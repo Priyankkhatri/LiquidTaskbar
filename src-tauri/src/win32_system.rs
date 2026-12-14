@@ -9,7 +9,7 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_A,
-    VK_D, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_N,
+    VK_D, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_N, VK_S,
     VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 
@@ -181,6 +181,10 @@ pub fn open_notifications() {
     send_win_chord(VK_N);
 }
 
+pub fn open_search() {
+    send_win_chord(VK_S);
+}
+
 pub fn open_ms_settings(page: &str) {
     let uri = if page.is_empty() {
         "ms-settings:".to_string()
@@ -296,5 +300,12 @@ mod tests {
         let m = get_memory_metrics();
         assert!(m.total_gb > 0.0);
         assert!(m.memory_load_percent <= 100);
+    }
+
+    #[test]
+    fn system_status_is_within_bounds() {
+        let s = get_system_status();
+        assert!(s.battery_percent <= 100);
+        assert!(s.volume_percent <= 100);
     }
 }

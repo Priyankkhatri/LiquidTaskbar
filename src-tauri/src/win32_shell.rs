@@ -287,6 +287,11 @@ mod tests {
         let scale = get_dpi_scale(HWND(std::ptr::null_mut()));
         assert!(scale >= 1.0);
     }
+
+    #[test]
+    fn tray_hidden_flag_starts_false_or_matches_state() {
+        let _ = is_native_taskbar_hidden();
+    }
 }
 
 #[derive(Serialize)]

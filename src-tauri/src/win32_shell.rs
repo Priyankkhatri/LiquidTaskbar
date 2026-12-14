@@ -1,6 +1,6 @@
 use serde::Serialize;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
@@ -210,7 +210,8 @@ fn debug_frozen_sample() -> &'static Mutex<Option<BackdropSample>> {
 }
 
 #[cfg(debug_assertions)]
-pub fn start_debug_capture_bridge(hwnd_val: isize) {
+pub fn start_debug_capture_bridge(hwnd_val: isize, app: tauri::AppHandle) {
+    use tauri::Emitter;
     std::thread::spawn(move || {
         let hwnd = HWND(hwnd_val as *mut c_void);
         let req = std::path::Path::new(r"D:\LiquidTaskbar\artifacts\hover-tests\.capture_req");
@@ -218,8 +219,18 @@ pub fn start_debug_capture_bridge(hwnd_val: isize) {
         let qa_phase = std::path::Path::new(r"D:\LiquidTaskbar\artifacts\hover-tests\.qa_phase");
         let qa_ready = std::path::Path::new(r"D:\LiquidTaskbar\artifacts\hover-tests\.qa_ready");
         let qa_raw = std::path::Path::new(r"D:\LiquidTaskbar\artifacts\hover-tests\.qa_raw_path");
+        let qa_cmd = std::path::Path::new(r"D:\LiquidTaskbar\artifacts\hover-tests\.qa_cmd");
         loop {
             std::thread::sleep(std::time::Duration::from_millis(12));
+            if qa_cmd.exists() {
+                if let Ok(cmd_str) = std::fs::read_to_string(qa_cmd) {
+                    let _ = std::fs::remove_file(qa_cmd);
+                    let trimmed = cmd_str.trim();
+                    if !trimmed.is_empty() {
+                        let _ = app.emit("qa-control", trimmed.to_string());
+                    }
+                }
+            }
             if req.exists() {
                 unsafe {
                     let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
@@ -387,6 +398,49 @@ mod tests {
         let max = *samples.last().unwrap();
         println!("capture_us (n={}): avg={}us, p95={}us, max={}us", samples.len(), avg, p95, max);
     }
+
+    #[test]
+    fn benchmark_backdrop_resolutions() {
+        let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow() };
+        for (w, h) in [(256, 24), (512, 48), (768, 60)] {
+            let mut times = Vec::with_capacity(20);
+            let mut raw_bytes = 0usize;
+            let mut b64_bytes = 0usize;
+            for _ in 0..20 {
+                if let Some((s, raw)) = capture_dock_backdrop_raw_sized(hwnd, w, h) {
+                    times.push(s.capture_us);
+                    raw_bytes = raw.len();
+                    b64_bytes = s.rgba_base64.len();
+                }
+            }
+            assert!(!times.is_empty());
+            times.sort_unstable();
+            let avg = times.iter().sum::<u64>() / times.len() as u64;
+            let p95 = times[(times.len() * 95 / 100).min(times.len() - 1)];
+            let max = *times.last().unwrap();
+            println!(
+                "res={}x{} raw={}B b64={}B capture_us (n={}): avg={}us p95={}us max={}us",
+                w,
+                h,
+                raw_bytes,
+                b64_bytes,
+                times.len(),
+                avg,
+                p95,
+                max
+            );
+        }
+    }
+}
+
+static BACKDROP_WIDTH: AtomicI32 = AtomicI32::new(512);
+static BACKDROP_HEIGHT: AtomicI32 = AtomicI32::new(48);
+
+pub fn set_backdrop_resolution(width: u32, height: u32) {
+    let w = (width as i32).clamp(64, 1024);
+    let h = (height as i32).clamp(16, 128);
+    BACKDROP_WIDTH.store(w, Ordering::SeqCst);
+    BACKDROP_HEIGHT.store(h, Ordering::SeqCst);
 }
 
 #[derive(Serialize, Clone)]
@@ -396,10 +450,28 @@ pub struct BackdropSample {
     pub height: u32,
     pub avg_luma: f32,
     pub capture_us: u64,
+    pub frame_hash: String,
     pub rgba_base64: String,
 }
 
+fn fnv1a_64_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", hash)
+}
+
 pub fn capture_dock_backdrop(hwnd: HWND) -> Option<BackdropSample> {
+    capture_dock_backdrop_sized(
+        hwnd,
+        BACKDROP_WIDTH.load(Ordering::SeqCst),
+        BACKDROP_HEIGHT.load(Ordering::SeqCst),
+    )
+}
+
+pub fn capture_dock_backdrop_sized(hwnd: HWND, dst_w: i32, dst_h: i32) -> Option<BackdropSample> {
     #[cfg(debug_assertions)]
     if DEBUG_FREEZE_MODE.load(Ordering::SeqCst) {
         if let Ok(g) = debug_frozen_sample().lock() {
@@ -408,10 +480,18 @@ pub fn capture_dock_backdrop(hwnd: HWND) -> Option<BackdropSample> {
             }
         }
     }
-    capture_dock_backdrop_raw(hwnd).map(|(s, _)| s)
+    capture_dock_backdrop_raw_sized(hwnd, dst_w, dst_h).map(|(s, _)| s)
 }
 
 fn capture_dock_backdrop_raw(hwnd: HWND) -> Option<(BackdropSample, Vec<u8>)> {
+    capture_dock_backdrop_raw_sized(
+        hwnd,
+        BACKDROP_WIDTH.load(Ordering::SeqCst),
+        BACKDROP_HEIGHT.load(Ordering::SeqCst),
+    )
+}
+
+fn capture_dock_backdrop_raw_sized(hwnd: HWND, req_w: i32, req_h: i32) -> Option<(BackdropSample, Vec<u8>)> {
     let t0 = std::time::Instant::now();
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
@@ -427,8 +507,8 @@ fn capture_dock_backdrop_raw(hwnd: HWND) -> Option<(BackdropSample, Vec<u8>)> {
             return None;
         }
 
-        let dst_w: i32 = 256;
-        let dst_h: i32 = 24;
+        let dst_w: i32 = req_w.clamp(64, 1024);
+        let dst_h: i32 = req_h.clamp(16, 128);
 
         let screen_dc = GetDC(None);
         if screen_dc.0.is_null() {
@@ -506,11 +586,13 @@ fn capture_dock_backdrop_raw(hwnd: HWND) -> Option<(BackdropSample, Vec<u8>)> {
             luma_sum += (0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64) / 255.0;
         }
 
+        let frame_hash = fnv1a_64_hex(&rgba);
         let sample = BackdropSample {
             width: dst_w as u32,
             height: dst_h as u32,
             avg_luma: (luma_sum / px_count) as f32,
             capture_us: t0.elapsed().as_micros() as u64,
+            frame_hash,
             rgba_base64: crate::utils::encode_base64(&rgba),
         };
         Some((sample, rgba))

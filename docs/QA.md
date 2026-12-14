@@ -1,0 +1,13 @@
+# Visual & Hover Physics QA Guide
+
+## Hover Physics Targets
+- **Layout:** Fixed `baseSize × baseSize` (`flex-shrink: 0`) on `.dock-item-wrapper` and `.dock-icon-btn` — zero sibling displacement.
+- **Scale & Lift:** `1.16x` peak scale, `-3px` vertical lift (`transformOrigin: "center bottom"`), cosine falloff over `108px`.
+- **Spring:** Overdamped (`mass: 0.45, stiffness: 420, damping: 38`) — zero overshoot.
+
+## Checklist
+1. Idle state, first/middle/last icon hover, between-icon hover.
+2. Rapid sweep & abrupt direction reversal.
+3. Leaving dock mid-animation.
+4. Dark vs. bright desktop backgrounds (adaptive `avgLuma` ink).
+5. Fullscreen auto-hide (`F11`) and `Shell_SecondaryTrayWnd` preservation on `DISPLAY6`.

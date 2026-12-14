@@ -10,4 +10,8 @@ Set-Location "D:\LiquidTaskbar\src-tauri"
 cargo build --release --bins
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "Release binaries ready at: D:\LiquidTaskbar\src-tauri\target\release\liquid-taskbar.exe & taskbar-watchdog.exe"
+Set-Location "D:\LiquidTaskbar"
+powershell -NoProfile -ExecutionPolicy Bypass -File "D:\LiquidTaskbar\scripts\package-portable.ps1"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+Write-Host "Release binaries & portable package ready at: D:\LiquidTaskbar\dist-package\LiquidTaskbar-win64"

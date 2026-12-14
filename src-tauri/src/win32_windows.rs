@@ -115,19 +115,7 @@ fn encode_rgba_png_data_url(width: u32, height: u32, rgba: &[u8]) -> String {
     png_chunk(b"IDAT", &zlib, &mut png);
     png_chunk(b"IEND", &[], &mut png);
 
-    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut b64 = String::with_capacity((png.len() + 2) / 3 * 4);
-    for chunk in png.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        b64.push(B64[((n >> 18) & 63) as usize] as char);
-        b64.push(B64[((n >> 12) & 63) as usize] as char);
-        b64.push(if chunk.len() > 1 { B64[((n >> 6) & 63) as usize] as char } else { '=' });
-        b64.push(if chunk.len() > 2 { B64[(n & 63) as usize] as char } else { '=' });
-    }
-    format!("data:image/png;base64,{}", b64)
+    format!("data:image/png;base64,{}", crate::utils::encode_base64(&png))
 }
 
 unsafe fn hicon_to_data_url(hicon: HICON) -> Option<String> {

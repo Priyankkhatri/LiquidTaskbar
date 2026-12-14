@@ -399,26 +399,12 @@ pub fn capture_dock_backdrop(hwnd: HWND) -> Option<BackdropSample> {
             luma_sum += (0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64) / 255.0;
         }
 
-        const B64: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut b64 = String::with_capacity((rgba.len() + 2) / 3 * 4);
-        for chunk in rgba.chunks(3) {
-            let b0 = chunk[0] as u32;
-            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-            let n = (b0 << 16) | (b1 << 8) | b2;
-            b64.push(B64[((n >> 18) & 63) as usize] as char);
-            b64.push(B64[((n >> 12) & 63) as usize] as char);
-            b64.push(if chunk.len() > 1 { B64[((n >> 6) & 63) as usize] as char } else { '=' });
-            b64.push(if chunk.len() > 2 { B64[(n & 63) as usize] as char } else { '=' });
-        }
-
         Some(BackdropSample {
             width: dst_w as u32,
             height: dst_h as u32,
             avg_luma: (luma_sum / px_count) as f32,
             capture_us: t0.elapsed().as_micros() as u64,
-            rgba_base64: b64,
+            rgba_base64: crate::utils::encode_base64(&rgba),
         })
     }
 }

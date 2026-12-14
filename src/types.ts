@@ -1,9 +1,11 @@
 export type DockMode = "floating" | "appbar";
+export type DockEdge = "bottom" | "top";
 export type BlurMode = "none" | "acrylic" | "blur";
 
 export interface ThemeConfig {
   presetName: string;
   dockMode: DockMode;
+  dockEdge: DockEdge;
   blurMode: BlurMode;
   hideNativeTaskbar: boolean;
   hideOnFullscreen: boolean;
@@ -101,6 +103,7 @@ export const THEME_PRESETS: Record<string, Partial<ThemeConfig>> = {
 export const DEFAULT_THEME: ThemeConfig = {
   presetName: "Clear Glass",
   dockMode: "floating",
+  dockEdge: "bottom",
   blurMode: "none",
   hideNativeTaskbar: true,
   hideOnFullscreen: true,

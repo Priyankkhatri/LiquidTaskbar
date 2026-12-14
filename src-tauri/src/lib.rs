@@ -212,6 +212,7 @@ fn debug_write_qa_metrics(json: String) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    win32_shell::apply_process_error_mode_safeguard();
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             set_native_taskbar_hidden,

@@ -119,19 +119,19 @@ export function LiquidBackdropCanvas({
           ctx.save();
           ctx.clearRect(0, 0, cw, ch);
 
-          // 1. Opaque blurred core suppresses sharp background text while transmitting color
+          // 1. Spatially varying core diffusion (14px preserves optical depth & reduces bright cloudiness without increasing opacity)
           ctx.globalAlpha = 1.0;
-          ctx.fillStyle = isLightRef.current ? "rgba(244, 247, 251, 0.92)" : "rgba(10, 13, 18, 0.92)";
+          ctx.fillStyle = isLightRef.current ? "rgba(244, 247, 251, 0.85)" : "rgba(10, 13, 18, 0.90)";
           ctx.fillRect(0, 0, cw, ch);
-          ctx.filter = "blur(18px) saturate(142%)";
-          ctx.drawImage(off, -18, -6, cw + 36, ch + 12);
+          ctx.filter = "blur(14px) saturate(148%)";
+          ctx.drawImage(off, -16, -5, cw + 32, ch + 10);
 
           // 2. Crisp meniscus edge bands sample the UV-warped edge pixels
           if (refractionStrength > 0) {
             const strengthNorm = Math.min(1, refractionStrength / 10);
             const bands = [
-              { h: 10, blur: 6.0, alpha: 0.28 * strengthNorm, bright: 1.03 },
-              { h: 5, blur: 2.5, alpha: 0.42 * strengthNorm, bright: 1.09 },
+              { h: 10, blur: 5.0, alpha: 0.30 * strengthNorm, bright: 1.03 },
+              { h: 5, blur: 2.2, alpha: 0.46 * strengthNorm, bright: 1.08 },
             ];
             for (const b of bands) {
               const srcSlice = Math.max(3, Math.round((b.h / ch) * sample.height));

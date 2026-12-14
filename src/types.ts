@@ -9,6 +9,7 @@ export interface ThemeConfig {
   hideOnFullscreen: boolean;
   autoHide: boolean;
   showMediaControls: boolean;
+  showSystemStats: boolean;
   excludeFromCapture: boolean;
   glassOpacity: number;
   tintColor: string;
@@ -104,6 +105,7 @@ export const DEFAULT_THEME: ThemeConfig = {
   hideOnFullscreen: true,
   autoHide: false,
   showMediaControls: true,
+  showSystemStats: false,
   excludeFromCapture: false,
   glassOpacity: 0.08,
   tintColor: "#ffffff",

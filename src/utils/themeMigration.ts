@@ -10,9 +10,15 @@ export interface MigrationInput {
 }
 
 /**
- * Pure one-time migration helper for Stage 6.2.
+ * Pure one-time migration helper for Stage 6.2/6.3.
  * Upgrades legacy Clear Glass (`blurMode: "none"`) defaults to `"acrylic"` once
  * without touching any other saved preferences or overriding deliberate `"none"` picks.
+ *
+ * Known limitation: pre-Stage-6.1 installations shipped `DEFAULT_THEME.blurMode = "none"`
+ * without a separate "user explicitly chose blurMode" flag. A pre-Stage-6.1 user who
+ * kept `"Clear Glass"` while specifically preferring `"none"` is migrated once on first
+ * launch (`liquid_taskbar_migrated_acrylic_v1`) and can re-select `"none"` permanently
+ * thereafter (`liquid_taskbar_blur_user_set_v1`).
  */
 export function resolveMigratedTheme(
   defaults: ThemeConfig,

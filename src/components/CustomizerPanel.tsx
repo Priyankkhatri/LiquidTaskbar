@@ -1,0 +1,204 @@
+import { motion } from "framer-motion";
+import { X } from "lucide-react";
+import { DockMode, THEME_PRESETS, ThemeConfig } from "../types";
+
+interface Props {
+  theme: ThemeConfig;
+  onChange: (patch: Partial<ThemeConfig>) => void;
+  onClose: () => void;
+}
+
+export function CustomizerPanel({ theme, onChange, onClose }: Props) {
+  return (
+    <motion.div
+      className="customizer-drawer"
+      initial={{ opacity: 0, y: 18, scale: 0.96 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={{ opacity: 0, y: 16, scale: 0.96 }}
+      transition={{ type: "spring", stiffness: 420, damping: 30 }}
+    >
+      <div className="customizer-header">
+        <div>
+          <div className="customizer-title">Liquid Glass Studio</div>
+          <div className="customizer-sub">Live theme, Win32 shell & spring physics</div>
+        </div>
+        <button type="button" className="icon-close-btn" onClick={onClose}>
+          <X size={15} />
+        </button>
+      </div>
+
+      <div className="preset-row">
+        {Object.keys(THEME_PRESETS).map((name) => (
+          <button
+            key={name}
+            type="button"
+            className={`preset-chip ${theme.presetName === name ? "selected" : ""}`}
+            onClick={() => onChange(THEME_PRESETS[name])}
+          >
+            {name}
+          </button>
+        ))}
+      </div>
+
+      <div className="customizer-grid">
+        <label className="control-toggle">
+          <span>Hide Windows Taskbar</span>
+          <input
+            type="checkbox"
+            checked={theme.hideNativeTaskbar}
+            onChange={(e) => onChange({ hideNativeTaskbar: e.target.checked })}
+          />
+        </label>
+
+        <label className="control-toggle">
+          <span>Hide in Fullscreen</span>
+          <input
+            type="checkbox"
+            checked={theme.hideOnFullscreen}
+            onChange={(e) => onChange({ hideOnFullscreen: e.target.checked })}
+          />
+        </label>
+
+        <label className="control-toggle">
+          <span>Auto-Hide Dock</span>
+          <input
+            type="checkbox"
+            checked={theme.autoHide}
+            onChange={(e) => onChange({ autoHide: e.target.checked })}
+          />
+        </label>
+
+        <label className="control-toggle">
+          <span>Media Controls</span>
+          <input
+            type="checkbox"
+            checked={theme.showMediaControls}
+            onChange={(e) => onChange({ showMediaControls: e.target.checked })}
+          />
+        </label>
+
+        <label className="control-toggle">
+          <span>Hide from Capture</span>
+          <input
+            type="checkbox"
+            checked={theme.excludeFromCapture}
+            onChange={(e) => onChange({ excludeFromCapture: e.target.checked })}
+          />
+        </label>
+
+        <div className="control-row">
+          <span>Dock Mode</span>
+          <select
+            value={theme.dockMode}
+            onChange={(e) => onChange({ dockMode: e.target.value as DockMode })}
+          >
+            <option value="floating">Floating Pill</option>
+            <option value="appbar">Docked AppBar</option>
+          </select>
+        </div>
+
+        <div className="control-row">
+          <span>Tint & Accent</span>
+          <div className="color-pair">
+            <input
+              type="color"
+              value={theme.tintColor}
+              onChange={(e) => onChange({ tintColor: e.target.value })}
+              title="Glass Tint"
+            />
+            <input
+              type="color"
+              value={theme.accentColor}
+              onChange={(e) => onChange({ accentColor: e.target.value })}
+              title="Accent Glow"
+            />
+          </div>
+        </div>
+
+        <div className="control-row">
+          <span>Dock Height ({theme.dockHeight}px)</span>
+          <input
+            type="range"
+            min={52}
+            max={76}
+            step={2}
+            value={theme.dockHeight}
+            onChange={(e) => onChange({ dockHeight: parseInt(e.target.value, 10) })}
+          />
+        </div>
+
+        <div className="control-row">
+          <span>Bottom Gap ({theme.marginBottom}px)</span>
+          <input
+            type="range"
+            min={0}
+            max={28}
+            step={1}
+            value={theme.marginBottom}
+            onChange={(e) => onChange({ marginBottom: parseInt(e.target.value, 10) })}
+          />
+        </div>
+
+        <div className="control-row">
+          <span>Glass Opacity ({Math.round(theme.glassOpacity * 100)}%)</span>
+          <input
+            type="range"
+            min={0.05}
+            max={0.75}
+            step={0.01}
+            value={theme.glassOpacity}
+            onChange={(e) => onChange({ glassOpacity: parseFloat(e.target.value) })}
+          />
+        </div>
+
+        <div className="control-row">
+          <span>Magnification ({theme.magnification.toFixed(2)}x)</span>
+          <input
+            type="range"
+            min={1.0}
+            max={1.18}
+            step={0.01}
+            value={Math.min(1.18, theme.magnification)}
+            onChange={(e) => onChange({ magnification: parseFloat(e.target.value) })}
+          />
+        </div>
+
+        <div className="control-row">
+          <span>Refraction ({theme.refractionStrength})</span>
+          <input
+            type="range"
+            min={0}
+            max={14}
+            step={1}
+            value={theme.refractionStrength}
+            onChange={(e) => onChange({ refractionStrength: parseInt(e.target.value, 10) })}
+          />
+        </div>
+
+        <div className="control-row">
+          <span>Corner Radius ({theme.cornerRadius}px)</span>
+          <input
+            type="range"
+            min={8}
+            max={34}
+            step={1}
+            value={theme.cornerRadius}
+            onChange={(e) => onChange({ cornerRadius: parseInt(e.target.value, 10) })}
+          />
+        </div>
+
+        <div className="control-row">
+          <span>Spring Stiffness ({theme.springStiffness})</span>
+          <input
+            type="range"
+            min={180}
+            max={700}
+            step={10}
+            value={theme.springStiffness}
+            onChange={(e) => onChange({ springStiffness: parseInt(e.target.value, 10) })}
+          />
+        </div>
+      </div>
+    </motion.div>
+  );
+}

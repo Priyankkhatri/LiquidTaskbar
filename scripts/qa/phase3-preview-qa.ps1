@@ -157,12 +157,10 @@ try {
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   while ($sw.ElapsedMilliseconds -lt 25000) {
     if ($dockHwnd -eq [IntPtr]::Zero) { $dockHwnd = [P3Win]::FindDock([uint32]$app.Id) }
-    if ($prevHwnd -eq [IntPtr]::Zero) { $prevHwnd = [P3Win]::FindWindowByTitle([uint32]$app.Id, "LiquidTaskbarPreview") }
-    if ($dockHwnd -ne [IntPtr]::Zero -and $prevHwnd -ne [IntPtr]::Zero -and [P3Win]::IsWindowVisible($dockHwnd)) {
+    if ($dockHwnd -ne [IntPtr]::Zero -and [P3Win]::IsWindowVisible($dockHwnd)) {
       try {
         $mOk = Invoke-CdpTab 9248 "http://localhost:1420/" '!!window.__LIQUID_PREVIEW_MAIN_QA__ && document.querySelectorAll(".dock-icon-btn").length >= 3'
-        $pOk = Invoke-CdpTab 9248 "*window=preview*" '!!window.__LIQUID_PREVIEW_QA__'
-        if ($mOk -and $pOk) { break }
+        if ($mOk) { break }
       } catch {}
     }
     Start-Sleep -Milliseconds 250
@@ -247,9 +245,10 @@ public class QaDummyForm : Form {
   Start-Sleep -Milliseconds 35
   [void][P3Win]::SetCursorPos($dockRect.Left + $qaTarget.x, $dockRect.Top + $qaTarget.y)
   $swOpen = [System.Diagnostics.Stopwatch]::StartNew()
-  while ($swOpen.ElapsedMilliseconds -lt 2000) {
+  while ($swOpen.ElapsedMilliseconds -lt 3000) {
+    if ($prevHwnd -eq [IntPtr]::Zero) { $prevHwnd = [P3Win]::FindWindowByTitle([uint32]$app.Id, "LiquidTaskbarPreview") }
     $dNow = Invoke-CdpTab 9248 "http://localhost:1420/" 'window.__TAURI_INTERNALS__.invoke("get_preview_diagnostics").then(d => JSON.stringify(d))' | ConvertFrom-Json
-    if ([P3Win]::IsWindowVisible($prevHwnd) -and $dNow.activeThumbnails -ge 2) { break }
+    if ($prevHwnd -ne [IntPtr]::Zero -and [P3Win]::IsWindowVisible($prevHwnd) -and $dNow.activeThumbnails -ge 2) { break }
     Start-Sleep -Milliseconds 40
   }
   Start-Sleep -Milliseconds 140

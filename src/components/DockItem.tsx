@@ -1,72 +1,71 @@
-import { useRef } from "react";
-import { motion, MotionValue, useSpring, useTransform } from "framer-motion";
+import React, { useEffect, useRef } from "react";
+import { motion } from "framer-motion";
 import { AppWindow } from "lucide-react";
+import type { ProfileMotionPresets } from "../motion/MotionPresets";
 import { DockAppItem, ThemeConfig } from "../types";
 
 interface DockItemProps {
   item: DockAppItem;
-  mouseX: MotionValue<number>;
-  theme: ThemeConfig;
+  theme: Pick<ThemeConfig, "dockHeight" | "dockEdge">;
+  indicatorTransition: ProfileMotionPresets["indicatorTransition"];
+  reducedMotion: boolean;
+  registerIcon: (id: string, el: HTMLElement | null) => void;
   onClick: (item: DockAppItem) => void;
   onContextMenu?: (e: React.MouseEvent, item: DockAppItem) => void;
+  onHoverPreview?: (item: DockAppItem, el: HTMLElement) => void;
+  onLeavePreview?: (item: DockAppItem) => void;
 }
 
-const INTERACTION_RADIUS = 108;
-
-export function DockItem({ item, mouseX, theme, onClick, onContextMenu }: DockItemProps) {
-  const wrapperRef = useRef<HTMLDivElement>(null);
-
+export const DockItem = React.memo(function DockItem({
+  item,
+  theme,
+  indicatorTransition,
+  reducedMotion,
+  registerIcon,
+  onClick,
+  onContextMenu,
+  onHoverPreview,
+  onLeavePreview,
+}: DockItemProps) {
+  const buttonRef = useRef<HTMLButtonElement>(null);
   const baseSize = Math.max(34, Math.round(theme.dockHeight * 0.6));
-  const maxScale = Math.min(1.16, Math.max(1.04, theme.magnification));
+  const origin = theme.dockEdge === "top" ? "center top" : "center bottom";
 
-  const targetScale = useTransform(mouseX, (val) => {
-    if (!Number.isFinite(val) || !wrapperRef.current) return 1;
-    const rect = wrapperRef.current.getBoundingClientRect();
-    const center = rect.left + rect.width / 2;
-    const dist = Math.abs(val - center);
-    if (dist >= INTERACTION_RADIUS) return 1;
-    // Smooth cosine falloff with zero sharp edges
-    const t = 0.5 * (1 + Math.cos((Math.PI * dist) / INTERACTION_RADIUS));
-    return 1 + (maxScale - 1) * t;
-  });
-
-  const targetLift = useTransform(targetScale, [1, maxScale], [0, -3]);
-
-  // Overdamped spring: responsive with zero overshoot
-  const scale = useSpring(targetScale, {
-    mass: 0.45,
-    stiffness: 420,
-    damping: 38,
-  });
-
-  const y = useSpring(targetLift, {
-    mass: 0.45,
-    stiffness: 420,
-    damping: 38,
-  });
+  useEffect(() => {
+    registerIcon(item.id, buttonRef.current);
+    return () => registerIcon(item.id, null);
+  }, [item.id, registerIcon]);
 
   return (
     <motion.div
-      ref={wrapperRef}
       className="dock-item-wrapper"
       style={{ width: baseSize, height: baseSize }}
-      initial={{ opacity: 0, scale: 0.7 }}
-      animate={{ opacity: 1, scale: 1 }}
-      exit={{ opacity: 0, scale: 0.65 }}
-      transition={{ duration: 0.18, ease: "easeOut" }}
+      initial={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.78 }}
+      animate={reducedMotion ? { opacity: 1 } : { opacity: 1, scale: 1 }}
+      exit={reducedMotion ? { opacity: 0 } : { opacity: 0, scale: 0.72 }}
+      transition={reducedMotion ? { duration: 0.12 } : { duration: 0.17, ease: "easeOut" }}
     >
-      <motion.button
+      <button
+        ref={buttonRef}
         type="button"
-        className={`dock-icon-btn ${item.isActive ? "is-active" : ""}`}
+        data-item-id={item.id}
+        className={`dock-icon-btn ${item.isActive ? "is-active" : ""} ${item.needsAttention ? "needs-attention" : ""}`}
         style={{
           width: baseSize,
           height: baseSize,
-          scale,
-          y,
-          transformOrigin: "center bottom",
+          transformOrigin: origin,
         }}
-        whileTap={{ scale: 0.92 }}
         onClick={() => onClick(item)}
+        onMouseEnter={(e) => {
+          if (item.hwnd) {
+            onHoverPreview?.(item, e.currentTarget);
+          }
+        }}
+        onMouseLeave={() => {
+          if (item.hwnd) {
+            onLeavePreview?.(item);
+          }
+        }}
         onAuxClick={(e) => {
           if (e.button === 1 && item.hwnd) {
             e.preventDefault();
@@ -79,18 +78,14 @@ export function DockItem({ item, mouseX, theme, onClick, onContextMenu }: DockIt
             onContextMenu(e, item);
           }
         }}
-        title={item.title}
+        data-tooltip={item.hwnd ? undefined : item.title}
         aria-label={item.title}
       >
         {item.isActive && (
           <motion.span
             layoutId="active-glass-pill"
             className="active-glass-pill"
-            transition={{
-              type: "spring",
-              stiffness: 420,
-              damping: 36,
-            }}
+            transition={indicatorTransition}
           />
         )}
 
@@ -103,13 +98,13 @@ export function DockItem({ item, mouseX, theme, onClick, onContextMenu }: DockIt
         </span>
 
         <span
-          className="running-dot"
+          className={`running-dot ${item.isActive ? "is-active" : item.hwnd ? "is-running" : "is-pinned"}`}
           style={{
-            width: item.isActive ? 10 : 4,
-            opacity: item.isActive ? 0.92 : item.hwnd ? 0.45 : 0.2,
+            width: item.isActive ? 11 : item.hwnd ? 5 : 3,
+            opacity: item.isActive ? 0.94 : item.hwnd ? 0.52 : 0.22,
           }}
         />
-      </motion.button>
+      </button>
     </motion.div>
   );
-}
+});

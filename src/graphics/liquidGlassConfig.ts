@@ -35,8 +35,8 @@ export interface LiquidGlassShaderConfig {
 
 export const BLUR_PROFILES: Record<BlurMode, { blurAmount: number; blurIterations: number }> = {
   none: { blurAmount: 0.0, blurIterations: 0 },
-  acrylic: { blurAmount: 0.3, blurIterations: 3 },
-  blur: { blurAmount: 0.62, blurIterations: 6 },
+  acrylic: { blurAmount: 0.48, blurIterations: 4 },
+  blur: { blurAmount: 0.78, blurIterations: 6 },
 };
 
 /**
@@ -50,23 +50,23 @@ export const DOCK_GLASS_DEFAULTS: LiquidGlassShaderConfig = {
   refraction: 0.65,
   chromAberration: 0.025,
   edgeHighlight: 0.08,
-  specular: 0.14,
+  specular: 0.16,
   fresnel: 0.7,
   distortion: 0.005,
   cornerRadius: 30,
-  zRadius: 16,
+  zRadius: 11.4,
   opacity: 1.0,
-  saturation: 0.22,
-  tintStrength: 0.12,
+  saturation: 0.3,
+  tintStrength: 0.05,
   brightness: 0.0,
   shadowOpacity: 0.0,
   shadowSpread: 0,
   shadowOffsetY: 0,
   bevelMode: 0,
-  centerPull: 0.4,
-  edgeSharpness: 0.45,
+  centerPull: 0.34,
+  edgeSharpness: 0.68,
   veilColor: [0.02, 0.03, 0.05],
-  veilAlpha: 0.16,
+  veilAlpha: 0.15,
 };
 
 export interface DockShaderBuildOptions {
@@ -84,16 +84,16 @@ export function buildDockShaderConfig(
   options: DockShaderBuildOptions = {},
 ): LiquidGlassShaderConfig {
   const radius = theme.dockMode === "appbar" ? 0 : theme.cornerRadius;
-  const bevelDepth = Math.max(10, Math.min(20, theme.dockHeight * 0.27));
+  const bevelDepth = Math.max(8, Math.min(13, theme.dockHeight * 0.19));
   const refractScale = Math.max(0, Math.min(1.5, theme.refractionStrength / 9.2));
 
   const effectiveBlurMode: BlurMode = options.blurModeOverride ?? theme.blurMode;
   const blurProfile = BLUR_PROFILES[effectiveBlurMode] ?? BLUR_PROFILES.acrylic;
 
-  // Stage 6.1 calibrated veil (verified across 0.10..0.28): eliminates cloudy grey
-  // washout while preserving icon readability (~0.17 light / ~0.15 dark on Clear Glass).
-  const baseVeil = isLightBackdrop ? 0.16 : 0.14;
-  const computedVeil = Math.min(0.55, baseVeil + theme.glassOpacity * 0.45);
+  // Phase 2 calibrated adaptive veil: spatially concentrated in frosted core via FS_GLASS,
+  // keeping curved outer meniscus jewel-clear while preserving readable center contrast.
+  const baseVeil = isLightBackdrop ? 0.13 : 0.14;
+  const computedVeil = Math.min(0.54, baseVeil + theme.glassOpacity * 0.45);
   const veilAlpha =
     options.veilAlphaOverride !== undefined && options.veilAlphaOverride !== null
       ? Math.max(0, Math.min(0.92, options.veilAlphaOverride))
@@ -104,14 +104,14 @@ export function buildDockShaderConfig(
     cornerRadius: radius,
     zRadius: bevelDepth,
     refraction: DOCK_GLASS_DEFAULTS.refraction * refractScale,
-    chromAberration: DOCK_GLASS_DEFAULTS.chromAberration * Math.max(0.4, refractScale),
+    chromAberration: DOCK_GLASS_DEFAULTS.chromAberration * Math.max(0.35, refractScale * 0.85),
     blurAmount: blurProfile.blurAmount,
     blurIterations: blurProfile.blurIterations,
-    veilColor: isLightBackdrop ? [0.95, 0.97, 0.99] : [0.02, 0.03, 0.05],
+    veilColor: isLightBackdrop ? [0.96, 0.975, 0.99] : [0.02, 0.03, 0.05],
     veilAlpha,
-    edgeHighlight: isLightBackdrop ? 0.09 : 0.11,
-    fresnel: isLightBackdrop ? 0.55 : 0.78,
-    specular: isLightBackdrop ? 0.11 : 0.15,
-    brightness: isLightBackdrop ? 0.02 : -0.01,
+    edgeHighlight: isLightBackdrop ? 0.085 : 0.105,
+    fresnel: isLightBackdrop ? 0.58 : 0.82,
+    specular: isLightBackdrop ? 0.13 : 0.18,
+    brightness: isLightBackdrop ? 0.01 : -0.005,
   };
 }

@@ -82,6 +82,35 @@ static DOCK_HWND_FOR_HOOK: AtomicIsize = AtomicIsize::new(0);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
 static HOOK_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+struct DockHookSlot {
+    hwnd: AtomicIsize,
+    visible: AtomicBool,
+    left: AtomicI32,
+    top: AtomicI32,
+    right: AtomicI32,
+    bottom: AtomicI32,
+}
+
+impl DockHookSlot {
+    const fn new() -> Self {
+        Self {
+            hwnd: AtomicIsize::new(0),
+            visible: AtomicBool::new(false),
+            left: AtomicI32::new(0),
+            top: AtomicI32::new(0),
+            right: AtomicI32::new(0),
+            bottom: AtomicI32::new(0),
+        }
+    }
+}
+
+const MAX_DOCK_HOOK_SLOTS: usize = 4;
+static DOCK_HOOK_SLOTS: [DockHookSlot; MAX_DOCK_HOOK_SLOTS] = [
+    DockHookSlot::new(),
+    DockHookSlot::new(),
+    DockHookSlot::new(),
+    DockHookSlot::new(),
+];
 static DOCK_HOOK_VISIBLE: AtomicBool = AtomicBool::new(false);
 static DOCK_HOOK_LEFT: AtomicI32 = AtomicI32::new(0);
 static DOCK_HOOK_TOP: AtomicI32 = AtomicI32::new(0);
@@ -807,6 +836,19 @@ pub fn is_point_outside_rect(pt: POINT, rect: RECT) -> bool {
     pt.x < rect.left || pt.x >= rect.right || pt.y < rect.top || pt.y >= rect.bottom
 }
 
+pub fn remove_outside_click_hook_bounds(self_hwnd: HWND) {
+    let raw = self_hwnd.0 as isize;
+    if raw == 0 {
+        return;
+    }
+    for slot in &DOCK_HOOK_SLOTS {
+        if slot.hwnd.load(Ordering::Relaxed) == raw {
+            slot.visible.store(false, Ordering::Release);
+            slot.hwnd.store(0, Ordering::Release);
+        }
+    }
+}
+
 /// Refreshes lock-free dock visibility and bounds read by the WH_MOUSE_LL callback so the
 /// low-level OS mouse hook performs ZERO Win32 syscalls (`GetWindowRect`/`IsWindowVisible`).
 pub fn sync_outside_click_hook_bounds(self_hwnd: HWND) {
@@ -814,21 +856,53 @@ pub fn sync_outside_click_hook_bounds(self_hwnd: HWND) {
         DOCK_HOOK_VISIBLE.store(false, Ordering::Release);
         return;
     }
-    DOCK_HWND_FOR_HOOK.store(self_hwnd.0 as isize, Ordering::Relaxed);
+    let raw = self_hwnd.0 as isize;
+    if DOCK_HWND_FOR_HOOK.load(Ordering::Relaxed) == 0 {
+        DOCK_HWND_FOR_HOOK.store(raw, Ordering::Relaxed);
+    }
+    let mut target_slot: Option<&DockHookSlot> = DOCK_HOOK_SLOTS
+        .iter()
+        .find(|s| s.hwnd.load(Ordering::Relaxed) == raw);
+    if target_slot.is_none() {
+        for slot in &DOCK_HOOK_SLOTS {
+            if slot
+                .hwnd
+                .compare_exchange(0, raw, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                target_slot = Some(slot);
+                break;
+            }
+        }
+    }
     unsafe {
         let vis = IsWindowVisible(self_hwnd).as_bool();
         if vis {
             let mut wr = RECT::default();
             if GetWindowRect(self_hwnd, &mut wr).is_ok() {
-                DOCK_HOOK_LEFT.store(wr.left, Ordering::Relaxed);
-                DOCK_HOOK_TOP.store(wr.top, Ordering::Relaxed);
-                DOCK_HOOK_RIGHT.store(wr.right, Ordering::Relaxed);
-                DOCK_HOOK_BOTTOM.store(wr.bottom, Ordering::Relaxed);
-                DOCK_HOOK_VISIBLE.store(true, Ordering::Release);
+                if let Some(slot) = target_slot {
+                    slot.left.store(wr.left, Ordering::Relaxed);
+                    slot.top.store(wr.top, Ordering::Relaxed);
+                    slot.right.store(wr.right, Ordering::Relaxed);
+                    slot.bottom.store(wr.bottom, Ordering::Relaxed);
+                    slot.visible.store(true, Ordering::Release);
+                }
+                if DOCK_HWND_FOR_HOOK.load(Ordering::Relaxed) == raw {
+                    DOCK_HOOK_LEFT.store(wr.left, Ordering::Relaxed);
+                    DOCK_HOOK_TOP.store(wr.top, Ordering::Relaxed);
+                    DOCK_HOOK_RIGHT.store(wr.right, Ordering::Relaxed);
+                    DOCK_HOOK_BOTTOM.store(wr.bottom, Ordering::Relaxed);
+                    DOCK_HOOK_VISIBLE.store(true, Ordering::Release);
+                }
                 return;
             }
         }
-        DOCK_HOOK_VISIBLE.store(false, Ordering::Release);
+        if let Some(slot) = target_slot {
+            slot.visible.store(false, Ordering::Release);
+        }
+        if DOCK_HWND_FOR_HOOK.load(Ordering::Relaxed) == raw {
+            DOCK_HOOK_VISIBLE.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -858,16 +932,40 @@ unsafe extern "system" fn outside_mouse_ll_proc(code: i32, wparam: WPARAM, lpara
     if code >= 0 && !crate::win32_shell::is_shutdown_in_progress() {
         let msg = wparam.0 as u32;
         if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
-            if DOCK_HOOK_VISIBLE.load(Ordering::Acquire) && lparam.0 != 0 {
-                let wr = RECT {
-                    left: DOCK_HOOK_LEFT.load(Ordering::Relaxed),
-                    top: DOCK_HOOK_TOP.load(Ordering::Relaxed),
-                    right: DOCK_HOOK_RIGHT.load(Ordering::Relaxed),
-                    bottom: DOCK_HOOK_BOTTOM.load(Ordering::Relaxed),
-                };
-                if wr.right > wr.left && wr.bottom > wr.top {
-                    let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-                    let outside_dock = is_point_outside_rect(info.pt, wr);
+            if lparam.0 != 0 {
+                let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let mut any_dock_visible = false;
+                let mut inside_any_dock = false;
+                for slot in &DOCK_HOOK_SLOTS {
+                    if slot.visible.load(Ordering::Acquire) {
+                        let wr = RECT {
+                            left: slot.left.load(Ordering::Relaxed),
+                            top: slot.top.load(Ordering::Relaxed),
+                            right: slot.right.load(Ordering::Relaxed),
+                            bottom: slot.bottom.load(Ordering::Relaxed),
+                        };
+                        if wr.right > wr.left && wr.bottom > wr.top {
+                            any_dock_visible = true;
+                            if !is_point_outside_rect(info.pt, wr) {
+                                inside_any_dock = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !any_dock_visible && DOCK_HOOK_VISIBLE.load(Ordering::Acquire) {
+                    let wr = RECT {
+                        left: DOCK_HOOK_LEFT.load(Ordering::Relaxed),
+                        top: DOCK_HOOK_TOP.load(Ordering::Relaxed),
+                        right: DOCK_HOOK_RIGHT.load(Ordering::Relaxed),
+                        bottom: DOCK_HOOK_BOTTOM.load(Ordering::Relaxed),
+                    };
+                    if wr.right > wr.left && wr.bottom > wr.top {
+                        any_dock_visible = true;
+                        inside_any_dock = !is_point_outside_rect(info.pt, wr);
+                    }
+                }
+                if any_dock_visible && !inside_any_dock {
                     let inside_preview = if PREVIEW_HOOK_VISIBLE.load(Ordering::Acquire) {
                         let pwr = RECT {
                             left: PREVIEW_HOOK_LEFT.load(Ordering::Relaxed),
@@ -879,7 +977,7 @@ unsafe extern "system" fn outside_mouse_ll_proc(code: i32, wparam: WPARAM, lpara
                     } else {
                         false
                     };
-                    if outside_dock && !inside_preview {
+                    if !inside_preview {
                         OUTSIDE_CLICK_SEQ.fetch_add(1, Ordering::SeqCst);
                     }
                 }

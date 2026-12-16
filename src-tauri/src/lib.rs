@@ -407,9 +407,45 @@ fn debug_write_qa_metrics(json: String) {
     let _ = json;
 }
 
+#[tauri::command]
+fn get_lifecycle_diag() -> win32_shell::LifecycleDiag {
+    win32_shell::get_lifecycle_diag()
+}
+
+#[tauri::command]
+fn report_frontend_error(
+    kind: String,
+    message: String,
+    stack: String,
+    component_stack: String,
+    retry_count: u32,
+    unrecoverable: bool,
+) -> bool {
+    eprintln!(
+        "[LiquidTaskbar][FrontendError] kind={} retryCount={} unrecoverable={} message={}",
+        kind, retry_count, unrecoverable, message
+    );
+    if !stack.is_empty() {
+        eprintln!("[LiquidTaskbar][FrontendError] stack={}", stack);
+    }
+    if !component_stack.is_empty() {
+        eprintln!("[LiquidTaskbar][FrontendError] componentStack={}", component_stack);
+    }
+    if unrecoverable && kind == "dock" {
+        win32_shell::set_native_taskbar_visible(true);
+        return true;
+    }
+    false
+}
+
+pub fn should_allow_multi_instance(args: &[String], is_debug: bool) -> bool {
+    is_debug && args.iter().any(|a| a == "--allow-multi-instance")
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let allow_multi = std::env::args().any(|a| a == "--allow-multi-instance");
+    let cli_args: Vec<String> = std::env::args().collect();
+    let allow_multi = should_allow_multi_instance(&cli_args, cfg!(debug_assertions));
     let single_mutex = if !allow_multi {
         unsafe {
             let h = CreateMutexW(None, false, w!("Local\\LiquidTaskbarSingleInstanceMutex"));
@@ -435,6 +471,8 @@ pub fn run() {
             get_native_taskbar_hidden,
             get_watchdog_status,
             get_shell_diagnostics,
+            get_lifecycle_diag,
+            report_frontend_error,
             configure_dock,
             set_dock_visible,
             get_dock_environment,
@@ -479,6 +517,7 @@ pub fn run() {
             }
             if let Some(hwnd) = get_main_hwnd(app.handle()) {
                 win32_shell::install_taskbar_recovery_hooks(hwnd);
+                win32_shell::install_window_lifecycle_subclass(hwnd, app.handle().clone());
                 win32_shell::apply_toolwindow_style(hwnd);
                 if !win32_shell::set_native_taskbar_visible(false) {
                     let st = win32_shell::get_watchdog_status();
@@ -569,5 +608,21 @@ pub fn run() {
         unsafe {
             let _ = CloseHandle(m);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_never_allows_multi_instance_even_with_flag() {
+        let args = vec![
+            "liquid-taskbar.exe".to_string(),
+            "--allow-multi-instance".to_string(),
+        ];
+        assert!(!should_allow_multi_instance(&args, false));
+        assert!(should_allow_multi_instance(&args, true));
+        assert!(!should_allow_multi_instance(&["liquid-taskbar.exe".to_string()], true));
     }
 }

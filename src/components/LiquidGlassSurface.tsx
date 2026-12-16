@@ -2,7 +2,9 @@ import { useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { buildDockShaderConfig } from "../graphics/liquidGlassConfig";
 import { LiquidGlassRenderer, RenderFrameTimings } from "../graphics/LiquidGlassRenderer";
+import type { ShaderHoverState } from "../motion/AnimationController";
 import { BlurMode, ThemeConfig } from "../types";
+import { parseBackdropBinaryPacket } from "../utils/backdropBinary";
 
 export interface BackdropSample {
   width: number;
@@ -25,7 +27,10 @@ interface Props {
     ThemeConfig,
     "refractionStrength" | "glassOpacity" | "cornerRadius" | "dockHeight" | "dockMode" | "blurMode"
   >;
-  pointerNormX: number;
+  pointerNormX?: number;
+  pointerNormXRef?: { current: number };
+  getShaderHoverState?: () => ShaderHoverState;
+  onRegisterPointerRedraw?: (redraw: (() => void) | null) => void;
   veilAlphaOverride?: number | null;
   blurModeOverride?: BlurMode | null;
   contextLostHidden?: boolean;
@@ -51,16 +56,6 @@ export function getWebglLifecycleSnapshot() {
   return { ...MODULE_LIFECYCLE };
 }
 
-function decodeBase64Into(b64: string, existing: Uint8Array | null, neededLen: number): Uint8Array {
-  const bin = atob(b64);
-  const out = existing && existing.length === neededLen ? existing : new Uint8Array(neededLen);
-  const n = Math.min(bin.length, neededLen);
-  for (let i = 0; i < n; i++) {
-    out[i] = bin.charCodeAt(i);
-  }
-  return out;
-}
-
 /**
  * Hosts a single reusable WebGL 1 LiquidGlassRenderer behind the dock UI.
  * Falls back cleanly to Canvas 2D via `onFallback` if WebGL init or shader compile fails
@@ -69,7 +64,10 @@ function decodeBase64Into(b64: string, existing: Uint8Array | null, neededLen: n
 export function LiquidGlassSurface({
   active,
   theme,
-  pointerNormX,
+  pointerNormX = 0,
+  pointerNormXRef,
+  getShaderHoverState,
+  onRegisterPointerRedraw,
   veilAlphaOverride,
   blurModeOverride,
   contextLostHidden = false,
@@ -84,7 +82,7 @@ export function LiquidGlassSurface({
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rendererRef = useRef<LiquidGlassRenderer | null>(null);
-  const rgbaBufRef = useRef<Uint8Array | null>(null);
+  const lastSeqRef = useRef<number>(0);
   const isLightRef = useRef(isLightBackdrop);
   isLightRef.current = isLightBackdrop;
   const activeRef = useRef(active);
@@ -98,6 +96,8 @@ export function LiquidGlassSurface({
     onContextLost,
     onContextRestored,
     onFallback,
+    onRegisterPointerRedraw,
+    getShaderHoverState,
   });
   const latestSampleRef = useRef<{
     rgba: Uint8Array;
@@ -106,10 +106,34 @@ export function LiquidGlassSurface({
     frameHash: string;
     captureUs: number;
   } | null>(null);
+  const perfStatsRef = useRef({
+    ticks: 0,
+    inFlightSkips: 0,
+    unchangedFrames: 0,
+    changedFrames: 0,
+    lastPresentMs: 0,
+    lastChangedPresentMs: 0,
+    recent: [] as Array<{
+      tsEpoch: number;
+      tCall: number;
+      tRes: number;
+      tPresent: number;
+      captureUs: number;
+      ipcMs: number;
+      decodeMs: number;
+      renderMs: number;
+      gapMs: number;
+      changedGapMs: number;
+      submitTotalUs: number;
+      gpuElapsedUs: number | null;
+      changed: boolean;
+      cxNorm: number;
+    }>,
+  });
 
   activeRef.current = active;
   themeRef.current = theme;
-  pointerRef.current = pointerNormX;
+  pointerRef.current = pointerNormXRef ? pointerNormXRef.current : pointerNormX;
   overridesRef.current = { veilAlphaOverride, blurModeOverride };
   callbacksRef.current = {
     onLumaFlip,
@@ -118,6 +142,8 @@ export function LiquidGlassSurface({
     onContextLost,
     onContextRestored,
     onFallback,
+    onRegisterPointerRedraw,
+    getShaderHoverState,
   };
 
   const drawLatest = () => {
@@ -134,6 +160,8 @@ export function LiquidGlassSurface({
       blurModeOverride: overridesRef.current.blurModeOverride,
     });
 
+    const hoverState = callbacksRef.current.getShaderHoverState?.();
+    const pNorm = hoverState ? hoverState.normX : pointerNormXRef ? pointerNormXRef.current : pointerRef.current;
     const timings = renderer.renderFrame({
       rgba: latest.rgba,
       sampleWidth: latest.width,
@@ -143,7 +171,9 @@ export function LiquidGlassSurface({
       cssHeight: ch,
       dpr,
       config: shaderCfg,
-      pointerNormX: pointerRef.current,
+      pointerNormX: pNorm,
+      hoverMix: hoverState ? hoverState.mix : 0,
+      hoverIntensity: hoverState ? hoverState.intensity : 0.55,
     });
     if (timings) {
       callbacksRef.current.onRenderStats?.({
@@ -200,6 +230,9 @@ export function LiquidGlassSurface({
 
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => drawLatest()) : null;
     ro?.observe(canvas);
+    callbacksRef.current.onRegisterPointerRedraw?.(() => {
+      if (activeRef.current) drawLatest();
+    });
 
     let loseExt: WEBGL_lose_context | null = null;
     if (import.meta.env.DEV) {
@@ -212,10 +245,29 @@ export function LiquidGlassSurface({
           ...(rendererRef.current?.getDebugState() ?? { disposed: true }),
         }),
       };
+      (window as unknown as Record<string, unknown>).__LIQUID_BACKDROP_PERF__ = {
+        reset: () => {
+          perfStatsRef.current.ticks = 0;
+          perfStatsRef.current.inFlightSkips = 0;
+          perfStatsRef.current.unchangedFrames = 0;
+          perfStatsRef.current.changedFrames = 0;
+          perfStatsRef.current.lastPresentMs = 0;
+          perfStatsRef.current.lastChangedPresentMs = 0;
+          perfStatsRef.current.recent = [];
+        },
+        snapshot: () => ({
+          ticks: perfStatsRef.current.ticks,
+          inFlightSkips: perfStatsRef.current.inFlightSkips,
+          unchangedFrames: perfStatsRef.current.unchangedFrames,
+          changedFrames: perfStatsRef.current.changedFrames,
+          recent: perfStatsRef.current.recent.slice(),
+        }),
+      };
     }
 
     return () => {
       disposed = true;
+      callbacksRef.current.onRegisterPointerRedraw?.(null);
       window.removeEventListener("resize", onResize);
       ro?.disconnect();
       if (rendererRef.current) {
@@ -226,17 +278,19 @@ export function LiquidGlassSurface({
       }
       if (import.meta.env.DEV) {
         delete (window as unknown as Record<string, unknown>).__LIQUID_WEBGL_QA__;
+        delete (window as unknown as Record<string, unknown>).__LIQUID_BACKDROP_PERF__;
       }
     };
   }, [forceInitFailure]);
 
-  // Fast shader-only re-composite when theme, overrides, or pointer specular changes
+  // Fast shader-only re-composite when theme, overrides, luma polarity, or pointer specular changes
   useEffect(() => {
     if (active) {
       drawLatest();
     }
   }, [
     active,
+    isLightBackdrop,
     theme.refractionStrength,
     theme.glassOpacity,
     theme.cornerRadius,
@@ -248,51 +302,106 @@ export function LiquidGlassSurface({
     pointerNormX,
   ]);
 
-  // Preserve 11Hz (90ms) native desktop sampling
+  // Vsync-paced (requestAnimationFrame) binary backdrop acquisition with latest-frame-wins semantics
   useEffect(() => {
     if (!active || forceInitFailure) return;
     let mounted = true;
     let inFlight = false;
+    let rafId = 0;
 
-    const tick = () => {
-      if (inFlight || !rendererRef.current || rendererRef.current.contextLost) return;
+    const pump = () => {
+      if (!mounted) return;
+      rafId = window.requestAnimationFrame(pump);
+
+      if (inFlight) {
+        if (import.meta.env.DEV) perfStatsRef.current.inFlightSkips += 1;
+        return;
+      }
+      if (!rendererRef.current || rendererRef.current.contextLost) return;
+
       inFlight = true;
-      invoke<BackdropSample | null>("get_backdrop_sample")
-        .then((sample) => {
+      if (import.meta.env.DEV) perfStatsRef.current.ticks += 1;
+      const tCall = performance.now();
+      invoke<ArrayBuffer>("get_backdrop_binary", { lastSeq: lastSeqRef.current })
+        .then((buf) => {
           inFlight = false;
-          if (!mounted || !sample) return;
-          callbacksRef.current.onSampleTiming?.(sample.captureUs);
+          if (!mounted) return;
+          const pkt = parseBackdropBinaryPacket(buf);
+          if (!pkt) return;
+          const tRes = performance.now();
+          callbacksRef.current.onSampleTiming?.(pkt.captureUs);
 
-          if (!isLightRef.current && sample.avgLuma > 0.62) {
+          if (!isLightRef.current && pkt.avgLuma > 0.62) {
             isLightRef.current = true;
             callbacksRef.current.onLumaFlip(true);
-          } else if (isLightRef.current && sample.avgLuma < 0.52) {
+          } else if (isLightRef.current && pkt.avgLuma < 0.52) {
             isLightRef.current = false;
             callbacksRef.current.onLumaFlip(false);
           }
 
-          const needed = sample.width * sample.height * 4;
-          const prev = latestSampleRef.current;
-          const sameFrame =
-            Boolean(sample.frameHash) &&
-            prev !== null &&
-            prev.frameHash === sample.frameHash &&
-            prev.width === sample.width &&
-            prev.height === sample.height;
-
-          if (!sameFrame) {
-            const bytes = decodeBase64Into(sample.rgbaBase64, rgbaBufRef.current, needed);
-            rgbaBufRef.current = bytes;
+          const changed = pkt.rgba !== null && pkt.seq !== lastSeqRef.current;
+          if (changed && pkt.rgba) {
+            lastSeqRef.current = pkt.seq;
             latestSampleRef.current = {
-              rgba: bytes,
-              width: sample.width,
-              height: sample.height,
-              frameHash: sample.frameHash || `${sample.width}x${sample.height}:${sample.captureUs}`,
-              captureUs: sample.captureUs,
+              rgba: pkt.rgba,
+              width: pkt.width,
+              height: pkt.height,
+              frameHash: String(pkt.seq),
+              captureUs: pkt.captureUs,
             };
             drawLatest();
-          } else if (prev) {
-            prev.captureUs = sample.captureUs;
+            if (import.meta.env.DEV) perfStatsRef.current.changedFrames += 1;
+          } else {
+            if (latestSampleRef.current) {
+              latestSampleRef.current.captureUs = pkt.captureUs;
+            }
+            if (import.meta.env.DEV) perfStatsRef.current.unchangedFrames += 1;
+          }
+
+          if (import.meta.env.DEV) {
+            const tPresent = performance.now();
+            const ps = perfStatsRef.current;
+            const gapMs = ps.lastPresentMs > 0 ? tPresent - ps.lastPresentMs : 0;
+            ps.lastPresentMs = tPresent;
+            let changedGapMs = 0;
+            if (changed) {
+              changedGapMs = ps.lastChangedPresentMs > 0 ? tPresent - ps.lastChangedPresentMs : 0;
+              ps.lastChangedPresentMs = tPresent;
+            }
+            let cxNorm = -1;
+            const cur = latestSampleRef.current;
+            if (cur && cur.rgba.length > 0 && cur.width > 0 && cur.height > 0) {
+              const midY = Math.floor(cur.height / 2);
+              let sumX = 0;
+              let wSum = 0;
+              for (let x = 0; x < cur.width; x++) {
+                const idx = (midY * cur.width + x) * 4;
+                const mag = Math.max(0, cur.rgba[idx] + cur.rgba[idx + 2] - 2 * cur.rgba[idx + 1]);
+                if (mag > 80) {
+                  sumX += x * mag;
+                  wSum += mag;
+                }
+              }
+              if (wSum > 0) cxNorm = sumX / wSum / cur.width;
+            }
+            const dbg = rendererRef.current?.getDebugState();
+            ps.recent.push({
+              tsEpoch: Date.now(),
+              tCall,
+              tRes,
+              tPresent,
+              captureUs: pkt.captureUs,
+              ipcMs: +(tRes - tCall).toFixed(2),
+              decodeMs: 0,
+              renderMs: +(tPresent - tRes).toFixed(2),
+              gapMs: +gapMs.toFixed(2),
+              changedGapMs: +changedGapMs.toFixed(2),
+              submitTotalUs: rendererRef.current ? Math.round((tPresent - tRes) * 1000) : 0,
+              gpuElapsedUs: (dbg as { lastGpuElapsedUs?: number | null } | undefined)?.lastGpuElapsedUs ?? null,
+              changed,
+              cxNorm: +cxNorm.toFixed(4),
+            });
+            if (ps.recent.length > 400) ps.recent.shift();
           }
         })
         .catch(() => {
@@ -300,13 +409,12 @@ export function LiquidGlassSurface({
         });
     };
 
-    tick();
-    const id = setInterval(tick, 90);
+    rafId = window.requestAnimationFrame(pump);
     return () => {
       mounted = false;
-      clearInterval(id);
+      if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [active]);
+  }, [active, forceInitFailure]);
 
   const radius = theme.dockMode === "appbar" ? 0 : theme.cornerRadius;
 

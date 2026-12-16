@@ -175,7 +175,18 @@ fn cache_preview_session(payload: serde_json::Value) {
 
 #[tauri::command]
 fn get_latest_preview_session() -> Option<serde_json::Value> {
+    dwm_preview::mark_preview_stage("react_ready");
     latest_preview_session().lock().ok().and_then(|g| g.clone())
+}
+
+#[tauri::command]
+fn mark_preview_stage(stage: String) {
+    dwm_preview::mark_preview_stage(&stage);
+}
+
+#[tauri::command]
+fn get_preview_latency_diag() -> dwm_preview::PreviewLatencyDiag {
+    dwm_preview::get_preview_latency_diag()
 }
 
 fn clear_cached_preview_session() {
@@ -200,6 +211,7 @@ fn ensure_preview_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow>
         return Some(existing);
     }
 
+    dwm_preview::mark_preview_stage("native_build_start");
     let pw = WebviewWindowBuilder::new(
         app,
         "preview",
@@ -214,9 +226,11 @@ fn ensure_preview_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow>
     .skip_taskbar(true)
     .shadow(false)
     .focusable(false)
+    .focused(false)
     .visible(false)
     .build()
     .ok()?;
+    dwm_preview::mark_preview_stage("native_build_done");
 
     if let Ok(h) = pw.hwnd() {
         let phwnd = HWND(h.0);
@@ -225,6 +239,14 @@ fn ensure_preview_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow>
         win32_shell::sync_hwnd_capture_affinity(phwnd, exclude_cap);
     }
     Some(pw)
+}
+
+#[tauri::command]
+async fn prewarm_preview_window(app: tauri::AppHandle) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let _ = ensure_preview_window(&app);
+    })
+    .await;
 }
 
 #[tauri::command]
@@ -245,6 +267,7 @@ async fn position_and_show_preview_window(
         .or_else(|| get_main_hwnd(&app).map(|h| h.0 as isize))
         .unwrap_or(0);
     tauri::async_runtime::spawn_blocking(move || {
+        dwm_preview::mark_preview_stage("create_request");
         let dock_hwnd = HWND(dock_hwnd_raw as *mut std::ffi::c_void);
         let preview_win = ensure_preview_window(&app)?;
         let preview_hwnd = preview_win.hwnd().ok().map(|h| HWND(h.0))?;
@@ -260,6 +283,7 @@ async fn position_and_show_preview_window(
         )
         .map(|r| [r.left, r.top, r.right, r.bottom]);
         let _ = preview_win.show();
+        dwm_preview::mark_preview_stage("window_shown");
         rect
     })
     .await
@@ -276,6 +300,9 @@ fn sync_dwm_preview_slots(
     let Some(preview_hwnd) = get_preview_hwnd(&app) else {
         return;
     };
+    if !slots.is_empty() {
+        dwm_preview::mark_preview_stage("session_consumed");
+    }
     dwm_preview::sync_preview_thumbnails(preview_hwnd, slots, opacity_scale.unwrap_or(1.0));
 }
 
@@ -656,6 +683,9 @@ pub fn run() {
             enumerate_app_windows,
             cache_preview_session,
             get_latest_preview_session,
+            mark_preview_stage,
+            get_preview_latency_diag,
+            prewarm_preview_window,
             position_and_show_preview_window,
             sync_dwm_preview_slots,
             hide_window_previews,

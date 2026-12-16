@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { PreviewWindowApp } from "./components/preview/PreviewWindowApp";
 import "./styles.css";
 
@@ -10,6 +11,8 @@ const isPreviewWindow =
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    {isPreviewWindow ? <PreviewWindowApp /> : <App />}
+    <ErrorBoundary kind={isPreviewWindow ? "preview" : "dock"}>
+      {isPreviewWindow ? <PreviewWindowApp /> : <App />}
+    </ErrorBoundary>
   </React.StrictMode>,
 );

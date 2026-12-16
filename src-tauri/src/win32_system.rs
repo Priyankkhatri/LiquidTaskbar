@@ -1,5 +1,6 @@
 use serde::Serialize;
-use std::os::windows::process::CommandExt;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::NetworkManagement::IpHelper::{GetIfTable, MIB_IFROW, MIB_IFTABLE};
@@ -7,6 +8,11 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    REG_VALUE_TYPE,
+};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_A,
@@ -240,52 +246,135 @@ pub fn adjust_volume(delta: i32) {
     }
 }
 
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const RUN_VALUE_NAME: PCWSTR = w!("LiquidTaskbar");
+
+fn query_reg_sz_present(subkey: PCWSTR, value_name: PCWSTR) -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &mut hkey) != ERROR_SUCCESS {
+            return false;
+        }
+        let _guard = RegKeyGuard(hkey);
+        let mut reg_type = REG_VALUE_TYPE::default();
+        let mut cb_data = 0u32;
+        RegQueryValueExW(
+            hkey,
+            value_name,
+            None,
+            Some(&mut reg_type),
+            None,
+            Some(&mut cb_data),
+        ) == ERROR_SUCCESS
+            && reg_type == REG_SZ
+            && cb_data > 2
+    }
+}
+
+fn read_reg_sz_string(subkey: PCWSTR, value_name: PCWSTR) -> Option<String> {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &mut hkey) != ERROR_SUCCESS {
+            return None;
+        }
+        let _guard = RegKeyGuard(hkey);
+        let mut reg_type = REG_VALUE_TYPE::default();
+        let mut cb_data = 0u32;
+        if RegQueryValueExW(
+            hkey,
+            value_name,
+            None,
+            Some(&mut reg_type),
+            None,
+            Some(&mut cb_data),
+        ) != ERROR_SUCCESS
+            || reg_type != REG_SZ
+            || cb_data < 2
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; (cb_data as usize).div_ceil(2)];
+        if RegQueryValueExW(
+            hkey,
+            value_name,
+            None,
+            Some(&mut reg_type),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut cb_data),
+        ) != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
+fn write_or_delete_reg_sz(subkey: PCWSTR, value_name: PCWSTR, value: Option<&str>) -> bool {
+    unsafe {
+        if let Some(val) = value {
+            let mut hkey = HKEY::default();
+            let status = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey,
+                0,
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            );
+            if status != ERROR_SUCCESS {
+                return false;
+            }
+            let _guard = RegKeyGuard(hkey);
+            let wide: Vec<u16> = val.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+            RegSetValueExW(hkey, value_name, 0, REG_SZ, Some(bytes)) == ERROR_SUCCESS
+        } else {
+            let mut hkey = HKEY::default();
+            let open_status = RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_SET_VALUE, &mut hkey);
+            if open_status == ERROR_FILE_NOT_FOUND {
+                return true;
+            }
+            if open_status != ERROR_SUCCESS {
+                return false;
+            }
+            let _guard = RegKeyGuard(hkey);
+            let del_status = RegDeleteValueW(hkey, value_name);
+            del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND
+        }
+    }
+}
+
 pub fn get_run_at_startup() -> bool {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let output = std::process::Command::new("reg")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-            "/v",
-            "LiquidTaskbar",
-        ])
-        .output();
-    matches!(output, Ok(o) if o.status.success())
+    query_reg_sz_present(RUN_SUBKEY, RUN_VALUE_NAME)
 }
 
 pub fn set_run_at_startup(enable: bool) -> bool {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     if enable {
-        let exe = std::env::current_exe()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| r"D:\LiquidTaskbar\src-tauri\target\release\liquid-taskbar.exe".to_string());
-        let val = format!("\"{}\"", exe);
-        let _ = std::process::Command::new("reg")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "add",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "LiquidTaskbar",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &val,
-                "/f",
-            ])
-            .output();
-    } else {
-        let _ = std::process::Command::new("reg")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "delete",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "LiquidTaskbar",
-                "/f",
-            ])
-            .output();
+        let Ok(exe_path) = std::env::current_exe() else {
+            return false;
+        };
+        let val = format!("\"{}\"", exe_path.to_string_lossy());
+        if !write_or_delete_reg_sz(RUN_SUBKEY, RUN_VALUE_NAME, Some(&val)) {
+            return false;
+        }
+    } else if !write_or_delete_reg_sz(RUN_SUBKEY, RUN_VALUE_NAME, None) {
+        return false;
     }
     get_run_at_startup()
 }
@@ -344,6 +433,21 @@ mod tests {
         for _ in 0..50 {
             let s = get_system_status();
             assert!(s.volume_percent <= 100);
+        }
+    }
+
+    #[test]
+    fn native_registry_startup_round_trip() {
+        let qa_subkey = w!(r"Software\LiquidTaskbarQA");
+        let qa_val = w!("StartupRoundTripTest");
+        let expected = format!("\"{}\"", std::env::current_exe().unwrap().to_string_lossy());
+        assert!(write_or_delete_reg_sz(qa_subkey, qa_val, Some(&expected)));
+        assert!(query_reg_sz_present(qa_subkey, qa_val));
+        assert_eq!(read_reg_sz_string(qa_subkey, qa_val).as_deref(), Some(expected.as_str()));
+        assert!(write_or_delete_reg_sz(qa_subkey, qa_val, None));
+        assert!(!query_reg_sz_present(qa_subkey, qa_val));
+        unsafe {
+            let _ = windows::Win32::System::Registry::RegDeleteTreeW(HKEY_CURRENT_USER, qa_subkey);
         }
     }
 }

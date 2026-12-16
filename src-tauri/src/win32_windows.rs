@@ -164,7 +164,7 @@ fn cache_icon_url(cache_key: &str, url: Option<&str>) {
     }
 }
 
-fn prune_closed_hwnd_icons(active_hwnds: &[isize]) {
+pub(crate) fn prune_closed_hwnd_icons(active_hwnds: &[isize]) {
     if let Ok(mut guard) = icon_cache().lock() {
         guard.retain(|k, _| {
             if let Some(raw) = k.strip_prefix("hwnd:") {
@@ -416,13 +416,13 @@ unsafe fn extract_icon_for_window(hwnd: HWND, exe_path: &str, cache_key: &str) -
     result_url
 }
 
-struct CollectedWindow {
-    info: OpenWindowInfo,
-    effective_hwnd: isize,
-    is_minimized: bool,
-    monitor_rect: RECT,
-    source_width: i32,
-    source_height: i32,
+pub(crate) struct CollectedWindow {
+    pub(crate) info: OpenWindowInfo,
+    pub(crate) effective_hwnd: isize,
+    pub(crate) is_minimized: bool,
+    pub(crate) monitor_rect: RECT,
+    pub(crate) source_width: i32,
+    pub(crate) source_height: i32,
 }
 
 struct EnumCtx {
@@ -603,7 +603,7 @@ pub fn is_window_active_match(frame_hwnd: isize, effective_hwnd: isize, fg_hwnd:
     fg_hwnd != 0 && (frame_hwnd == fg_hwnd || effective_hwnd == fg_hwnd)
 }
 
-fn collect_ordered_windows(self_hwnd: HWND) -> Vec<CollectedWindow> {
+pub(crate) fn collect_ordered_windows(self_hwnd: HWND) -> Vec<CollectedWindow> {
     unsafe {
         let mut ctx = EnumCtx {
             fg_hwnd: GetForegroundWindow(),

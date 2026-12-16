@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capabilities for LiquidTaskbar",
-  "windows": ["main"],
+  "windows": ["main", "preview"],
   "permissions": ["core:default"]
 }

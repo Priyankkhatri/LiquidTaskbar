@@ -1,9 +1,10 @@
 use serde::Serialize;
+use std::os::windows::process::CommandExt;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
-use windows::Win32::NetworkManagement::IpHelper::{GetIfTable, MIB_IFTABLE};
+use windows::Win32::NetworkManagement::IpHelper::{GetIfTable, MIB_IFROW, MIB_IFTABLE};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -41,9 +42,26 @@ fn read_battery() -> (u8, bool, bool) {
     (100, false, false)
 }
 
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 fn read_volume() -> (u8, bool) {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com_guard = ComGuard {
+            should_uninit: hr.is_ok(),
+        };
         if let Ok(enumerator) =
             CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
         {
@@ -63,14 +81,17 @@ fn read_network_connected() -> bool {
     unsafe {
         let mut size: u32 = 0;
         let _ = GetIfTable(None, &mut size, false);
-        if size == 0 {
+        if (size as usize) < std::mem::size_of::<u32>() {
             return false;
         }
         let mut buf = vec![0u8; size as usize];
         let ptr = buf.as_mut_ptr() as *mut MIB_IFTABLE;
         if GetIfTable(Some(ptr), &mut size, false) == 0 {
             let table = &*ptr;
-            let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+            let row_offset = std::mem::size_of::<u32>();
+            let max_rows = (size as usize).saturating_sub(row_offset) / std::mem::size_of::<MIB_IFROW>();
+            let count = (table.dwNumEntries as usize).min(max_rows);
+            let rows = std::slice::from_raw_parts(table.table.as_ptr(), count);
             for row in rows {
                 // IF_TYPE_IEEE80211 = 71 (Wi-Fi), IF_TYPE_ETHERNET_CSMACD = 6 (Ethernet)
                 if (row.dwType == 71 || row.dwType == 6) && row.dwOperStatus.0 == 5 {
@@ -220,7 +241,9 @@ pub fn adjust_volume(delta: i32) {
 }
 
 pub fn get_run_at_startup() -> bool {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let output = std::process::Command::new("reg")
+        .creation_flags(CREATE_NO_WINDOW)
         .args([
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -232,12 +255,14 @@ pub fn get_run_at_startup() -> bool {
 }
 
 pub fn set_run_at_startup(enable: bool) -> bool {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     if enable {
         let exe = std::env::current_exe()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| r"D:\LiquidTaskbar\src-tauri\target\release\liquid-taskbar.exe".to_string());
         let val = format!("\"{}\"", exe);
         let _ = std::process::Command::new("reg")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "add",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -252,6 +277,7 @@ pub fn set_run_at_startup(enable: bool) -> bool {
             .output();
     } else {
         let _ = std::process::Command::new("reg")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "delete",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
@@ -311,5 +337,13 @@ mod tests {
         let s = get_system_status();
         assert!(s.battery_percent <= 100);
         assert!(s.volume_percent <= 100);
+    }
+
+    #[test]
+    fn repeated_system_status_polls_remain_balanced() {
+        for _ in 0..50 {
+            let s = get_system_status();
+            assert!(s.volume_percent <= 100);
+        }
     }
 }

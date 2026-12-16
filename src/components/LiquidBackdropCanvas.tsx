@@ -1,14 +1,7 @@
 import { useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { parseBackdropBinaryPacket } from "../utils/backdropBinary";
 import { buildLensLut } from "../utils/lensLut";
-
-interface BackdropSample {
-  width: number;
-  height: number;
-  avgLuma: number;
-  captureUs: number;
-  rgbaBase64: string;
-}
 
 interface Props {
   active: boolean;
@@ -31,142 +24,170 @@ export function LiquidBackdropCanvas({
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
+  const offImageDataRef = useRef<ImageData | null>(null);
   const lutRef = useRef<{ w: number; h: number; strength: number; lut: Int32Array } | null>(null);
-  const warpedBufRef = useRef<Uint8ClampedArray<ArrayBuffer> | null>(null);
+  const lastSeqRef = useRef<number>(0);
+  const lastPayloadRef = useRef<{
+    rgba: Uint8Array;
+    w: number;
+    h: number;
+    seq: number;
+  } | null>(null);
+  const lastCompositeRef = useRef<{ seq: number; strength: number; cw: number; ch: number } | null>(null);
   const isLightRef = useRef(isLightBackdrop);
   isLightRef.current = isLightBackdrop;
+  const callbacksRef = useRef({ onLumaFlip, onSampleTiming });
+  callbacksRef.current = { onLumaFlip, onSampleTiming };
 
   useEffect(() => {
     if (!active) return;
     let mounted = true;
+    let inFlight = false;
+    let rafId = 0;
 
     if (!offscreenRef.current) {
       offscreenRef.current = document.createElement("canvas");
     }
 
-    const tick = () => {
-      invoke<BackdropSample | null>("get_backdrop_sample")
-        .then((sample) => {
-          if (!mounted || !sample || !canvasRef.current || !offscreenRef.current) return;
-          onSampleTiming?.(sample.captureUs);
+    const composite = (srcBytes: Uint8Array, w: number, h: number, seq: number) => {
+      const canvas = canvasRef.current;
+      const off = offscreenRef.current;
+      if (!canvas || !off) return;
+      const cw = canvas.clientWidth || 720;
+      const ch = canvas.clientHeight || 60;
+      const prevComp = lastCompositeRef.current;
+      if (
+        prevComp &&
+        prevComp.seq === seq &&
+        prevComp.strength === refractionStrength &&
+        prevComp.cw === cw &&
+        prevComp.ch === ch
+      ) {
+        return;
+      }
 
-          if (!isLightRef.current && sample.avgLuma > 0.62) {
-            isLightRef.current = true;
-            onLumaFlip(true);
-          } else if (isLightRef.current && sample.avgLuma < 0.52) {
-            isLightRef.current = false;
-            onLumaFlip(false);
-          }
+      if (refractionStrength > 0 && (!lutRef.current || lutRef.current.w !== w || lutRef.current.h !== h || lutRef.current.strength !== refractionStrength)) {
+        lutRef.current = {
+          w,
+          h,
+          strength: refractionStrength,
+          lut: buildLensLut(w, h, refractionStrength),
+        };
+      }
 
-          const bin = atob(sample.rgbaBase64);
-          const srcBytes = new Uint8ClampedArray(bin.length);
-          for (let i = 0; i < bin.length; i++) {
-            srcBytes[i] = bin.charCodeAt(i);
-          }
+      if (off.width !== w || off.height !== h) {
+        off.width = w;
+        off.height = h;
+      }
+      const offCtx = off.getContext("2d");
+      if (!offCtx) return;
 
-          // Precompute 256x24 UV refraction LUT once per dimension/strength change
-          if (
-            refractionStrength > 0 &&
-            (!lutRef.current ||
-              lutRef.current.w !== sample.width ||
-              lutRef.current.h !== sample.height ||
-              lutRef.current.strength !== refractionStrength)
-          ) {
-            lutRef.current = {
-              w: sample.width,
-              h: sample.height,
-              strength: refractionStrength,
-              lut: buildLensLut(sample.width, sample.height, refractionStrength),
-            };
-          }
+      if (!offImageDataRef.current || offImageDataRef.current.width !== w || offImageDataRef.current.height !== h) {
+        offImageDataRef.current = offCtx.createImageData(w, h);
+      }
+      const imgData = offImageDataRef.current;
+      if (refractionStrength > 0 && lutRef.current) {
+        const lut = lutRef.current.lut;
+        const src32 = new Uint32Array(srcBytes.buffer, srcBytes.byteOffset, w * h);
+        const dst32 = new Uint32Array(imgData.data.buffer, imgData.data.byteOffset, w * h);
+        for (let i = 0; i < lut.length; i++) {
+          dst32[i] = src32[lut[i]];
+        }
+      } else {
+        imgData.data.set(srcBytes);
+      }
+      offCtx.putImageData(imgData, 0, 0);
 
-          let displayBytes: Uint8ClampedArray<ArrayBuffer> = srcBytes;
-          if (refractionStrength > 0 && lutRef.current) {
-            const needed = srcBytes.length;
-            if (!warpedBufRef.current || warpedBufRef.current.length !== needed) {
-              warpedBufRef.current = new Uint8ClampedArray(new ArrayBuffer(needed));
-            }
-            const dst = warpedBufRef.current;
-            const lut = lutRef.current.lut;
-            const src32 = new Uint32Array(srcBytes.buffer);
-            const dst32 = new Uint32Array(dst.buffer);
-            for (let i = 0; i < lut.length; i++) {
-              dst32[i] = src32[lut[i]];
-            }
-            displayBytes = dst;
-          }
+      if (canvas.width !== cw || canvas.height !== ch) {
+        canvas.width = cw;
+        canvas.height = ch;
+      }
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
 
-          const off = offscreenRef.current;
-          if (off.width !== sample.width || off.height !== sample.height) {
-            off.width = sample.width;
-            off.height = sample.height;
-          }
-          const offCtx = off.getContext("2d");
-          if (!offCtx) return;
-          offCtx.putImageData(
-            new ImageData(displayBytes, sample.width, sample.height),
-            0,
-            0
-          );
+      ctx.save();
+      ctx.clearRect(0, 0, cw, ch);
 
-          const canvas = canvasRef.current;
-          const cw = canvas.clientWidth || 720;
-          const ch = canvas.clientHeight || 60;
-          if (canvas.width !== cw || canvas.height !== ch) {
-            canvas.width = cw;
-            canvas.height = ch;
-          }
-          const ctx = canvas.getContext("2d");
-          if (!ctx) return;
+      // 1. Spatially varying core diffusion (14px preserves optical depth & reduces bright cloudiness without increasing opacity)
+      ctx.globalAlpha = 1.0;
+      ctx.fillStyle = isLightRef.current ? "rgba(244, 247, 251, 0.85)" : "rgba(10, 13, 18, 0.90)";
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.filter = "blur(14px) saturate(148%)";
+      ctx.drawImage(off, -16, -5, cw + 32, ch + 10);
 
-          ctx.save();
-          ctx.clearRect(0, 0, cw, ch);
+      // 2. Crisp meniscus edge bands sample the UV-warped edge pixels
+      if (refractionStrength > 0) {
+        const strengthNorm = Math.min(1, refractionStrength / 10);
+        const bands = [
+          { h: 10, blur: 5.0, alpha: 0.30 * strengthNorm, bright: 1.03 },
+          { h: 5, blur: 2.2, alpha: 0.46 * strengthNorm, bright: 1.08 },
+        ];
+        for (const b of bands) {
+          const srcSlice = Math.max(3, Math.round((b.h / ch) * h));
+          ctx.filter = `blur(${b.blur}px) saturate(155%) brightness(${b.bright})`;
+          ctx.globalAlpha = b.alpha;
+          ctx.drawImage(off, 0, 0, w, srcSlice, 0, 0, cw, b.h);
+          ctx.drawImage(off, 0, Math.max(0, h - srcSlice), w, srcSlice, 0, ch - b.h, cw, b.h);
+        }
+      }
 
-          // 1. Spatially varying core diffusion (14px preserves optical depth & reduces bright cloudiness without increasing opacity)
-          ctx.globalAlpha = 1.0;
-          ctx.fillStyle = isLightRef.current ? "rgba(244, 247, 251, 0.85)" : "rgba(10, 13, 18, 0.90)";
-          ctx.fillRect(0, 0, cw, ch);
-          ctx.filter = "blur(14px) saturate(148%)";
-          ctx.drawImage(off, -16, -5, cw + 32, ch + 10);
-
-          // 2. Crisp meniscus edge bands sample the UV-warped edge pixels
-          if (refractionStrength > 0) {
-            const strengthNorm = Math.min(1, refractionStrength / 10);
-            const bands = [
-              { h: 10, blur: 5.0, alpha: 0.30 * strengthNorm, bright: 1.03 },
-              { h: 5, blur: 2.2, alpha: 0.46 * strengthNorm, bright: 1.08 },
-            ];
-            for (const b of bands) {
-              const srcSlice = Math.max(3, Math.round((b.h / ch) * sample.height));
-              ctx.filter = `blur(${b.blur}px) saturate(155%) brightness(${b.bright})`;
-              ctx.globalAlpha = b.alpha;
-              ctx.drawImage(off, 0, 0, sample.width, srcSlice, 0, 0, cw, b.h);
-              ctx.drawImage(
-                off,
-                0,
-                Math.max(0, sample.height - srcSlice),
-                sample.width,
-                srcSlice,
-                0,
-                ch - b.h,
-                cw,
-                b.h
-              );
-            }
-          }
-
-          ctx.restore();
-        })
-        .catch(() => {});
+      ctx.restore();
+      lastCompositeRef.current = {
+        seq,
+        strength: refractionStrength,
+        cw,
+        ch,
+      };
     };
 
-    tick();
-    const id = setInterval(tick, 90);
+    const pump = () => {
+      if (!mounted) return;
+      rafId = window.requestAnimationFrame(pump);
+      if (inFlight) return;
+      inFlight = true;
+
+      invoke<ArrayBuffer>("get_backdrop_binary", { lastSeq: lastSeqRef.current })
+        .then((buf) => {
+          inFlight = false;
+          if (!mounted) return;
+          const pkt = parseBackdropBinaryPacket(buf);
+          if (!pkt) return;
+          callbacksRef.current.onSampleTiming?.(pkt.captureUs);
+
+          if (!isLightRef.current && pkt.avgLuma > 0.62) {
+            isLightRef.current = true;
+            callbacksRef.current.onLumaFlip(true);
+          } else if (isLightRef.current && pkt.avgLuma < 0.52) {
+            isLightRef.current = false;
+            callbacksRef.current.onLumaFlip(false);
+          }
+
+          if (pkt.rgba && pkt.seq !== lastSeqRef.current) {
+            lastSeqRef.current = pkt.seq;
+            lastPayloadRef.current = {
+              rgba: pkt.rgba,
+              w: pkt.width,
+              h: pkt.height,
+              seq: pkt.seq,
+            };
+            composite(pkt.rgba, pkt.width, pkt.height, pkt.seq);
+          } else if (lastPayloadRef.current) {
+            // If refractionStrength or dock size changed while backdrop was static, re-composite cached buffer
+            const p = lastPayloadRef.current;
+            composite(p.rgba, p.w, p.h, p.seq);
+          }
+        })
+        .catch(() => {
+          inFlight = false;
+        });
+    };
+
+    rafId = window.requestAnimationFrame(pump);
     return () => {
       mounted = false;
-      clearInterval(id);
+      if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [active, refractionStrength, borderRadius, onLumaFlip, onSampleTiming]);
+  }, [active, refractionStrength, borderRadius]);
 
   return (
     <canvas

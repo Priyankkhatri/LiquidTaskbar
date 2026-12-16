@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::io::AsRawHandle;
@@ -17,7 +18,8 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject,
     SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE,
-    HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY, SRCCOPY,
+    HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    SRCCOPY,
 };
 use windows::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
@@ -64,7 +66,7 @@ pub fn is_cursor_at_bottom_edge(hwnd: HWND) -> bool {
     unsafe {
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_ok() {
-            let mon = get_primary_monitor_rect(hwnd);
+            let mon = get_monitor_rect_for_hwnd(hwnd);
             if pt.x < mon.left || pt.x > mon.right {
                 return false;
             }
@@ -452,6 +454,21 @@ pub fn ensure_watchdog_started() -> Result<(), String> {
     cmd.arg("--ready-event").arg(&ready_event_name);
     cmd.arg("--work-area")
         .arg(format!("{},{},{},{}", orig.left, orig.top, orig.right, orig.bottom));
+    for m in list_monitors() {
+        if !m.is_primary {
+            let wr = RECT {
+                left: m.work_left,
+                top: m.work_top,
+                right: m.work_left + m.work_width,
+                bottom: m.work_top + m.work_height,
+            };
+            if let Ok(mut sec_map) = secondary_work_areas().lock() {
+                sec_map.entry(m.device_name.clone()).or_insert(wr);
+            }
+            cmd.arg("--extra-work-area")
+                .arg(format!("{},{},{},{}", wr.left, wr.top, wr.right, wr.bottom));
+        }
+    }
 
     let spawn_res = cmd.spawn();
     unsafe {
@@ -585,6 +602,204 @@ pub fn get_watchdog_status() -> WatchdogStatus {
 
 fn saved_work_area() -> &'static Mutex<Option<RECT>> {
     SAVED_WORK_AREA.get_or_init(|| Mutex::new(None))
+}
+
+static SECONDARY_WORK_AREAS: OnceLock<Mutex<HashMap<String, RECT>>> = OnceLock::new();
+fn secondary_work_areas() -> &'static Mutex<HashMap<String, RECT>> {
+    SECONDARY_WORK_AREAS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Clone)]
+pub struct DockInstanceState {
+    pub label: String,
+    pub device_name: String,
+    pub is_primary: bool,
+    pub appbar_registered: bool,
+    pub last_layout: Option<DockLayoutParams>,
+}
+
+static DOCK_INSTANCES: OnceLock<Mutex<HashMap<isize, DockInstanceState>>> = OnceLock::new();
+fn dock_instances() -> &'static Mutex<HashMap<isize, DockInstanceState>> {
+    DOCK_INSTANCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn register_dock_instance(hwnd: HWND, label: &str, device_name: &str, is_primary: bool) {
+    let raw = hwnd.0 as isize;
+    if raw == 0 {
+        return;
+    }
+    if let Ok(mut map) = dock_instances().lock() {
+        map.entry(raw)
+            .and_modify(|s| {
+                s.label = label.to_string();
+                s.device_name = device_name.to_string();
+                s.is_primary = is_primary;
+            })
+            .or_insert(DockInstanceState {
+                label: label.to_string(),
+                device_name: device_name.to_string(),
+                is_primary,
+                appbar_registered: false,
+                last_layout: None,
+            });
+    }
+}
+
+pub fn unregister_dock_instance(hwnd: HWND) {
+    let raw = hwnd.0 as isize;
+    if raw == 0 {
+        return;
+    }
+    unregister_appbar(hwnd);
+    crate::win32_windows::remove_outside_click_hook_bounds(hwnd);
+    let removed = dock_instances().lock().ok().and_then(|mut m| m.remove(&raw));
+    if let Some(st) = removed {
+        if !st.is_primary && !SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
+            // Restore native secondary taskbar and work area for the removed monitor if still attached
+            if let Some(m) = list_monitors().into_iter().find(|x| x.device_name == st.device_name) {
+                let mon_rect = RECT {
+                    left: m.left,
+                    top: m.top,
+                    right: m.left + m.width,
+                    bottom: m.top + m.height,
+                };
+                set_secondary_taskbar_visible_for_monitor(mon_rect, true);
+                restore_secondary_work_area_for_device(&st.device_name, mon_rect);
+            }
+        }
+    }
+}
+
+pub fn list_registered_dock_hwnds() -> Vec<(String, isize, String, bool)> {
+    dock_instances()
+        .lock()
+        .map(|m| {
+            m.iter()
+                .map(|(&raw, s)| (s.label.clone(), raw, s.device_name.clone(), s.is_primary))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn set_secondary_taskbar_visible_for_monitor(mon_rect: RECT, visible: bool) -> bool {
+    if !visible && (!NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst) || SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst)) {
+        return false;
+    }
+    let trays = enumerate_live_tray_windows();
+    let mut changed = false;
+    for (raw, cname) in trays {
+        if cname != "Shell_SecondaryTrayWnd" {
+            continue;
+        }
+        let hwnd = HWND(raw as *mut c_void);
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } && mi.rcMonitor == mon_rect {
+            unsafe {
+                if visible {
+                    if !IsWindowVisible(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    }
+                    changed = true;
+                } else if is_window_responsive(hwnd) {
+                    if IsWindowVisible(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn expand_work_area_for_monitor(mon: RECT, device_name: Option<&str>, is_primary: bool) {
+    unsafe {
+        if is_primary {
+            expand_work_area_to_fullscreen();
+            return;
+        }
+        if let Some(dev) = device_name {
+            if let Ok(mut sec_map) = secondary_work_areas().lock() {
+                if !sec_map.contains_key(dev) {
+                    let hmon = MonitorFromPoint(
+                        POINT {
+                            x: mon.left + (mon.right - mon.left) / 2,
+                            y: mon.top + (mon.bottom - mon.top) / 2,
+                        },
+                        MONITOR_DEFAULTTONEAREST,
+                    );
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                        sec_map.insert(dev.to_string(), mi.rcWork);
+                    }
+                }
+            }
+        }
+        let mut full = mon;
+        let _ = SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            Some(&mut full as *mut RECT as *mut c_void),
+            SPIF_SENDCHANGE,
+        );
+    }
+}
+
+fn restore_secondary_work_area_for_device(device_name: &str, mon_rect: RECT) {
+    if let Ok(mut sec_map) = secondary_work_areas().lock() {
+        if let Some(orig) = sec_map.remove(device_name) {
+            let mut clamped = clamp_work_area_to_monitor(orig, mon_rect);
+            unsafe {
+                let _ = SystemParametersInfoW(
+                    SPI_SETWORKAREA,
+                    0,
+                    Some(&mut clamped as *mut RECT as *mut c_void),
+                    SPIF_SENDCHANGE,
+                );
+            }
+        }
+    }
+}
+
+fn restore_all_secondary_work_areas(non_blocking: bool) {
+    let guard_res = if non_blocking {
+        secondary_work_areas().try_lock().ok()
+    } else {
+        secondary_work_areas().lock().ok()
+    };
+    if let Some(mut sec_map) = guard_res {
+        for (_dev, orig) in sec_map.drain() {
+            let cx = orig.left + (orig.right - orig.left) / 2;
+            let cy = orig.top + (orig.bottom - orig.top) / 2;
+            let mut clamped = unsafe {
+                let hmon = MonitorFromPoint(POINT { x: cx, y: cy }, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    clamp_work_area_to_monitor(orig, mi.rcMonitor)
+                } else {
+                    orig
+                }
+            };
+            unsafe {
+                let _ = SystemParametersInfoW(
+                    SPI_SETWORKAREA,
+                    0,
+                    Some(&mut clamped as *mut RECT as *mut c_void),
+                    SPIF_SENDCHANGE,
+                );
+            }
+        }
+    }
 }
 
 fn expand_work_area_to_fullscreen() {
@@ -939,6 +1154,7 @@ pub fn set_native_taskbar_visible(visible: bool) -> bool {
     NATIVE_TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
     let _report = restore_all_native_taskbars();
     restore_work_area();
+    restore_all_secondary_work_areas(false);
     stop_watchdog();
     write_shell_status_snapshot();
     true
@@ -1013,8 +1229,19 @@ pub fn restore_shell_on_termination() {
     if hwnd_val != 0 {
         unregister_appbar(HWND(hwnd_val as *mut c_void));
     }
+    let all_hwnds: Vec<isize> = dock_instances()
+        .try_lock()
+        .ok()
+        .map(|m| m.keys().copied().collect())
+        .unwrap_or_default();
+    for raw in all_hwnds {
+        if raw != 0 {
+            unregister_appbar(HWND(raw as *mut c_void));
+        }
+    }
     let _ = restore_all_native_taskbars();
     restore_work_area_inner(true);
+    restore_all_secondary_work_areas(true);
     NATIVE_TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
     stop_watchdog_inner(true);
     write_shell_status_snapshot();
@@ -1499,14 +1726,35 @@ pub fn start_debug_capture_bridge(hwnd_val: isize, app: tauri::AppHandle) {
     });
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct MonitorSummary {
     pub left: i32,
     pub top: i32,
     pub width: i32,
     pub height: i32,
+    pub work_left: i32,
+    pub work_top: i32,
+    pub work_width: i32,
+    pub work_height: i32,
     pub is_primary: bool,
+    pub device_name: String,
+    pub dock_label: String,
+}
+
+pub fn sanitize_monitor_label(device_name: &str, is_primary: bool) -> String {
+    if is_primary {
+        return "main".to_string();
+    }
+    let clean: String = device_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if clean.is_empty() {
+        "dock-secondary".to_string()
+    } else {
+        format!("dock-{}", clean)
+    }
 }
 
 pub fn list_monitors() -> Vec<MonitorSummary> {
@@ -1517,18 +1765,31 @@ pub fn list_monitors() -> Vec<MonitorSummary> {
         lp: LPARAM,
     ) -> BOOL {
         let out = &mut *(lp.0 as *mut Vec<MonitorSummary>);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            let r = mi.rcMonitor;
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi.monitorInfo).as_bool() {
+            let r = mi.monitorInfo.rcMonitor;
+            let w = mi.monitorInfo.rcWork;
+            let is_primary = (mi.monitorInfo.dwFlags & 1) != 0;
+            let dev_len = mi
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(mi.szDevice.len());
+            let device_name = String::from_utf16_lossy(&mi.szDevice[..dev_len]);
+            let dock_label = sanitize_monitor_label(&device_name, is_primary);
             out.push(MonitorSummary {
                 left: r.left,
                 top: r.top,
                 width: r.right - r.left,
                 height: r.bottom - r.top,
-                is_primary: (mi.dwFlags & 1) != 0,
+                work_left: w.left,
+                work_top: w.top,
+                work_width: w.right - w.left,
+                work_height: w.bottom - w.top,
+                is_primary,
+                device_name,
+                dock_label,
             });
         }
         BOOL(1)
@@ -2328,7 +2589,22 @@ fn capture_dock_backdrop_raw_sized(hwnd: HWND, req_w: i32, req_h: i32) -> Option
 }
 
 pub fn unregister_appbar(hwnd: HWND) -> bool {
-    if APPBAR_REGISTERED.swap(false, Ordering::SeqCst) {
+    let raw = hwnd.0 as isize;
+    let mut was_reg = false;
+    if let Ok(mut map) = dock_instances().try_lock() {
+        if let Some(st) = map.get_mut(&raw) {
+            if st.appbar_registered {
+                st.appbar_registered = false;
+                was_reg = true;
+            }
+        }
+    }
+    if raw == MAIN_DOCK_HWND.load(Ordering::SeqCst) || raw == 0 {
+        if APPBAR_REGISTERED.swap(false, Ordering::SeqCst) {
+            was_reg = true;
+        }
+    }
+    if was_reg && !hwnd.0.is_null() {
         unsafe {
             let mut abd = APPBARDATA {
                 cbSize: std::mem::size_of::<APPBARDATA>() as u32,
@@ -2351,6 +2627,35 @@ fn get_dpi_scale(hwnd: HWND) -> f64 {
             1.0
         }
     }
+}
+
+pub fn get_monitor_rect_for_hwnd(hwnd: HWND) -> RECT {
+    let raw = hwnd.0 as isize;
+    if raw != 0 {
+        if let Ok(map) = dock_instances().try_lock() {
+            if let Some(st) = map.get(&raw) {
+                if let Some(m) = list_monitors().into_iter().find(|x| x.device_name == st.device_name) {
+                    return RECT {
+                        left: m.left,
+                        top: m.top,
+                        right: m.left + m.width,
+                        bottom: m.top + m.height,
+                    };
+                }
+            }
+        }
+        unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return info.rcMonitor;
+            }
+        }
+    }
+    get_primary_monitor_rect(hwnd)
 }
 
 pub fn get_primary_monitor_rect(_hwnd: HWND) -> RECT {
@@ -2414,24 +2719,29 @@ pub fn needs_reposition_for_env_change(hwnd: HWND) -> bool {
     if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
         return false;
     }
-    let mon = get_primary_monitor_rect(hwnd);
+    let mon = get_monitor_rect_for_hwnd(hwnd);
     let scale_milli = (get_dpi_scale(hwnd) * 1000.0).round() as i32;
     let cur_tray = unsafe {
         FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
             .map(|h| h.0 as isize)
             .unwrap_or(0)
     };
-    let layout = if let Ok(g) = last_layout().try_lock() {
-        g.clone()
+    let raw = hwnd.0 as isize;
+    let (layout, appbar_reg) = if let Ok(map) = dock_instances().try_lock() {
+        if let Some(st) = map.get(&raw) {
+            (st.last_layout.clone(), st.appbar_registered)
+        } else {
+            (last_layout().try_lock().ok().and_then(|g| g.clone()), APPBAR_REGISTERED.load(Ordering::SeqCst))
+        }
     } else {
-        None
+        (last_layout().try_lock().ok().and_then(|g| g.clone()), APPBAR_REGISTERED.load(Ordering::SeqCst))
     };
     let Some(l) = layout else {
         return false;
     };
     should_reposition_dock(
         &l.mode,
-        APPBAR_REGISTERED.load(Ordering::SeqCst),
+        appbar_reg,
         l.last_mon,
         mon,
         l.last_scale_milli,
@@ -2441,7 +2751,7 @@ pub fn needs_reposition_for_env_change(hwnd: HWND) -> bool {
     )
 }
 
-/// Detects primary monitor switches, resolution/DPI shifts, or Explorer Shell_TrayWnd
+/// Detects monitor switches, resolution/DPI shifts, or Explorer Shell_TrayWnd
 /// restarts and automatically re-anchors the dock + AppBar state cleanly.
 pub fn reposition_dock_if_display_changed(hwnd: HWND) -> bool {
     if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
@@ -2453,25 +2763,29 @@ pub fn reposition_dock_if_display_changed(hwnd: HWND) -> bool {
     if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
         return false;
     }
-    let mon = get_primary_monitor_rect(hwnd);
+    let mon = get_monitor_rect_for_hwnd(hwnd);
     let scale_milli = (get_dpi_scale(hwnd) * 1000.0).round() as i32;
     let cur_tray = unsafe {
         FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
             .map(|h| h.0 as isize)
             .unwrap_or(0)
     };
-
-    let layout = if let Ok(g) = last_layout().lock() {
-        g.clone()
+    let raw = hwnd.0 as isize;
+    let (layout, appbar_reg, is_primary, dev_name) = if let Ok(map) = dock_instances().lock() {
+        if let Some(st) = map.get(&raw) {
+            (st.last_layout.clone(), st.appbar_registered, st.is_primary, Some(st.device_name.clone()))
+        } else {
+            (last_layout().lock().ok().and_then(|g| g.clone()), APPBAR_REGISTERED.load(Ordering::SeqCst), true, None)
+        }
     } else {
-        None
+        (last_layout().lock().ok().and_then(|g| g.clone()), APPBAR_REGISTERED.load(Ordering::SeqCst), true, None)
     };
     let Some(l) = layout else {
         return false;
     };
     if !should_reposition_dock(
         &l.mode,
-        APPBAR_REGISTERED.load(Ordering::SeqCst),
+        appbar_reg,
         l.last_mon,
         mon,
         l.last_scale_milli,
@@ -2484,7 +2798,14 @@ pub fn reposition_dock_if_display_changed(hwnd: HWND) -> bool {
 
     if l.last_tray_hwnd != 0 && cur_tray != 0 && l.last_tray_hwnd != cur_tray {
         // Explorer restarted and cleared OS AppBar registrations + recreated Shell_TrayWnd.
-        APPBAR_REGISTERED.store(false, Ordering::SeqCst);
+        if let Ok(mut map) = dock_instances().lock() {
+            if let Some(st) = map.get_mut(&raw) {
+                st.appbar_registered = false;
+            }
+        }
+        if is_primary {
+            APPBAR_REGISTERED.store(false, Ordering::SeqCst);
+        }
         if NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst) && !SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst)
         {
             if let Ok(_op_guard) = taskbar_op_lock().try_lock() {
@@ -2492,13 +2813,17 @@ pub fn reposition_dock_if_display_changed(hwnd: HWND) -> bool {
                     && !SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst)
                 {
                     if !l.mode.eq_ignore_ascii_case("appbar") {
-                        expand_work_area_to_fullscreen();
+                        expand_work_area_for_monitor(mon, dev_name.as_deref(), is_primary);
                     }
-                    unsafe {
-                        let tray = HWND(cur_tray as *mut c_void);
-                        if is_window_responsive(tray) {
-                            let _ = ShowWindow(tray, SW_HIDE);
+                    if is_primary {
+                        unsafe {
+                            let tray = HWND(cur_tray as *mut c_void);
+                            if is_window_responsive(tray) {
+                                let _ = ShowWindow(tray, SW_HIDE);
+                            }
                         }
+                    } else {
+                        set_secondary_taskbar_visible_for_monitor(mon, false);
                     }
                 }
             }
@@ -2560,24 +2885,43 @@ fn position_dock_inner(
     let phys_dock_h = (logical_dock_height as f64 * scale).round() as i32;
     let phys_margin = (logical_margin_bottom as f64 * scale).round() as i32;
 
-    let mon = get_primary_monitor_rect(hwnd);
+    let mon = get_monitor_rect_for_hwnd(hwnd);
     let mon_w = mon.right - mon.left;
     let is_top = edge.eq_ignore_ascii_case("top");
-    DOCK_EDGE_IS_TOP.store(is_top, Ordering::SeqCst);
-    DOCK_PILL_PHYS_H.store(phys_dock_h.max(24), Ordering::SeqCst);
+    let raw = hwnd.0 as isize;
+    let (is_primary, dev_name, cur_appbar_reg) = dock_instances()
+        .try_lock()
+        .ok()
+        .and_then(|m| {
+            m.get(&raw)
+                .map(|s| (s.is_primary, Some(s.device_name.clone()), s.appbar_registered))
+        })
+        .unwrap_or((true, None, APPBAR_REGISTERED.load(Ordering::SeqCst)));
+
+    if is_primary {
+        DOCK_EDGE_IS_TOP.store(is_top, Ordering::SeqCst);
+        DOCK_PILL_PHYS_H.store(phys_dock_h.max(24), Ordering::SeqCst);
+    }
 
     if mode.eq_ignore_ascii_case("appbar") {
         unsafe {
-            let mut reg_ok = APPBAR_REGISTERED.load(Ordering::SeqCst);
+            let mut reg_ok = cur_appbar_reg;
             if !reg_ok {
                 let mut abd = APPBARDATA {
                     cbSize: std::mem::size_of::<APPBARDATA>() as u32,
                     hWnd: hwnd,
-                    uCallbackMessage: 0x8000 + 42,
+                    uCallbackMessage: 0x8000 + 42 + ((raw as u32) & 0xFF),
                     ..Default::default()
                 };
                 reg_ok = SHAppBarMessage(ABM_NEW, &mut abd) != 0;
-                APPBAR_REGISTERED.store(reg_ok, Ordering::SeqCst);
+                if let Ok(mut map) = dock_instances().lock() {
+                    if let Some(st) = map.get_mut(&raw) {
+                        st.appbar_registered = reg_ok;
+                    }
+                }
+                if is_primary {
+                    APPBAR_REGISTERED.store(reg_ok, Ordering::SeqCst);
+                }
             }
             let mut abd = APPBARDATA {
                 cbSize: std::mem::size_of::<APPBARDATA>() as u32,
@@ -2594,7 +2938,14 @@ fn position_dock_inner(
             if reg_ok {
                 SHAppBarMessage(ABM_QUERYPOS, &mut abd);
                 if SHAppBarMessage(ABM_SETPOS, &mut abd) == 0 {
-                    APPBAR_REGISTERED.store(false, Ordering::SeqCst);
+                    if let Ok(mut map) = dock_instances().lock() {
+                        if let Some(st) = map.get_mut(&raw) {
+                            st.appbar_registered = false;
+                        }
+                    }
+                    if is_primary {
+                        APPBAR_REGISTERED.store(false, Ordering::SeqCst);
+                    }
                 }
             }
             let rw = (abd.rc.right - abd.rc.left).max(mon_w);
@@ -2611,7 +2962,7 @@ fn position_dock_inner(
     } else {
         let was_appbar = unregister_appbar(hwnd);
         if was_appbar && NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst) {
-            expand_work_area_to_fullscreen();
+            expand_work_area_for_monitor(mon, dev_name.as_deref(), is_primary);
         }
         let clamped_w = phys_w.clamp(280, mon_w);
         let x = mon.left + (mon_w - clamped_w) / 2;
@@ -2638,17 +2989,25 @@ fn position_dock_inner(
             .map(|h| h.0 as isize)
             .unwrap_or(0)
     };
-    if let Ok(mut g) = last_layout().lock() {
-        *g = Some(DockLayoutParams {
-            mode: mode.to_string(),
-            edge: edge.to_string(),
-            logical_width,
-            logical_height,
-            logical_dock_height,
-            logical_margin_bottom,
-            last_mon: mon,
-            last_scale_milli: (scale * 1000.0).round() as i32,
-            last_tray_hwnd: cur_tray,
-        });
+    let params = DockLayoutParams {
+        mode: mode.to_string(),
+        edge: edge.to_string(),
+        logical_width,
+        logical_height,
+        logical_dock_height,
+        logical_margin_bottom,
+        last_mon: mon,
+        last_scale_milli: (scale * 1000.0).round() as i32,
+        last_tray_hwnd: cur_tray,
+    };
+    if let Ok(mut map) = dock_instances().lock() {
+        if let Some(st) = map.get_mut(&raw) {
+            st.last_layout = Some(params.clone());
+        }
+    }
+    if is_primary {
+        if let Ok(mut g) = last_layout().lock() {
+            *g = Some(params);
+        }
     }
 }

@@ -80,6 +80,8 @@ export class LiquidGlassRenderer {
   private lastFrameHash = "";
   private lastSampleW = 0;
   private lastSampleH = 0;
+  private lastBgTexW = 0;
+  private lastBgTexH = 0;
   private lastBlurAmount = -1;
   private lastBlurIterations = -1;
   private fboW = 0;
@@ -125,13 +127,20 @@ export class LiquidGlassRenderer {
       this.contextLost = false;
       this.fboSet = null;
       this.bgTex = null;
+      this.lastBgTexW = 0;
+      this.lastBgTexH = 0;
       this.pendingQueries = [];
       this.lastGpuElapsedUs = null;
       this.invalidateCache();
-      this.initPrograms();
-      this.initBuffers();
-      this.initTimerExtension();
-      this.callbacks.onContextRestored?.();
+      try {
+        this.initPrograms();
+        this.initBuffers();
+        this.initTimerExtension();
+        this.callbacks.onContextRestored?.();
+      } catch {
+        this.contextLost = true;
+        this.callbacks.onContextLost?.();
+      }
     };
 
     this.canvas.addEventListener("webglcontextlost", this.handleContextLost);
@@ -179,11 +188,18 @@ export class LiquidGlassRenderer {
     dpr: number;
     config: LiquidGlassShaderConfig;
     pointerNormX?: number;
+    hoverMix?: number;
+    hoverIntensity?: number;
   }): RenderFrameTimings | null {
     if (this.contextLost) return null;
     const tStart = performance.now();
     const { rgba, sampleWidth, sampleHeight, frameHash, cssWidth, cssHeight, dpr, config } = params;
     const pointerX = params.pointerNormX ?? 0;
+    const hoverMix = params.hoverMix ?? 0;
+    const hoverIntensity = params.hoverIntensity ?? 0.55;
+    if (sampleWidth <= 0 || sampleHeight <= 0 || rgba.length < sampleWidth * sampleHeight * 4) {
+      return null;
+    }
 
     const resized = this.resize(cssWidth * dpr, cssHeight * dpr);
     const fboSet = this.fboSet;
@@ -212,26 +228,44 @@ export class LiquidGlassRenderer {
 
     if (sampleChanged) {
       const tUp = performance.now();
+      let allocated = false;
       if (!this.bgTex) {
         this.bgTex = gl.createTexture();
+        allocated = true;
       }
       gl.bindTexture(gl.TEXTURE_2D, this.bgTex);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
-      gl.texImage2D(
-        gl.TEXTURE_2D,
-        0,
-        gl.RGBA,
-        sampleWidth,
-        sampleHeight,
-        0,
-        gl.RGBA,
-        gl.UNSIGNED_BYTE,
-        rgba,
-      );
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      if (allocated || sampleWidth !== this.lastBgTexW || sampleHeight !== this.lastBgTexH) {
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,
+          gl.RGBA,
+          sampleWidth,
+          sampleHeight,
+          0,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          rgba,
+        );
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        this.lastBgTexW = sampleWidth;
+        this.lastBgTexH = sampleHeight;
+      } else {
+        gl.texSubImage2D(
+          gl.TEXTURE_2D,
+          0,
+          0,
+          0,
+          sampleWidth,
+          sampleHeight,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          rgba,
+        );
+      }
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
 
       // Upsample raw native backdrop into panel-sized bg FBO once per changed sample
@@ -267,7 +301,8 @@ export class LiquidGlassRenderer {
       this.drawQuad(this.blitP, this.quadBuf);
 
       if (config.blurAmount > 0 && config.blurIterations > 0) {
-        const spread = config.blurAmount * 2.5;
+        const fboDprScale = Math.max(1, bh / 60);
+        const spread = config.blurAmount * 4.8 * fboDprScale;
         gl.useProgram(this.blurP);
         gl.uniform1i(this.blurU.u_tex, 0);
         for (let i = 0; i < config.blurIterations; i++) {
@@ -335,6 +370,8 @@ export class LiquidGlassRenderer {
     );
     gl.uniform1f(this.glassU.u_veilAlpha, config.veilAlpha);
     gl.uniform1f(this.glassU.u_pointerX, pointerX);
+    gl.uniform1f(this.glassU.u_hoverMix, hoverMix);
+    gl.uniform1f(this.glassU.u_hoverIntensity, hoverIntensity);
 
     this.drawQuad(this.glassP, this.panelBuf);
     gl.disable(gl.BLEND);
@@ -359,6 +396,7 @@ export class LiquidGlassRenderer {
       fboW: this.fboW,
       fboH: this.fboH,
       pendingQueries: this.pendingQueries.length,
+      lastGpuElapsedUs: this.lastGpuElapsedUs,
       gpuTimerSupported: this.timerExt !== null,
     };
   }
@@ -387,6 +425,12 @@ export class LiquidGlassRenderer {
       if (this.blitP) gl.deleteProgram(this.blitP);
       if (this.blurP) gl.deleteProgram(this.blurP);
       if (this.glassP) gl.deleteProgram(this.glassP);
+      // Shrink drawing buffer on teardown to release swapchain VRAM without poisoning
+      // a shared <canvas> element under React StrictMode remounts.
+      this.canvas.width = 1;
+      this.canvas.height = 1;
+      this.lastBgTexW = 0;
+      this.lastBgTexH = 0;
     }
   }
 
@@ -466,6 +510,8 @@ export class LiquidGlassRenderer {
       "u_veilColor",
       "u_veilAlpha",
       "u_pointerX",
+      "u_hoverMix",
+      "u_hoverIntensity",
     ]);
   }
 
@@ -493,7 +539,13 @@ export class LiquidGlassRenderer {
     const fbo = gl.createFramebuffer()!;
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (status !== gl.FRAMEBUFFER_COMPLETE) {
+      gl.deleteFramebuffer(fbo);
+      gl.deleteTexture(tex);
+      throw new Error(`LiquidGlassRenderer: incomplete FBO (${status}).`);
+    }
 
     return { fbo, tex, w, h };
   }

@@ -26,6 +26,19 @@ use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
 use crate::win32_shell;
 
 const HEADER_BYTES: usize = 24;
+const GDI_FALLBACK_INTERVAL_MS: u64 = 40; // ~25Hz sustained GDI fallback
+const POLL_INACTIVE_PARK_MS: u64 = 1200; // Park worker if no IPC poll for >1.2s
+
+/// Bounded exponential backoff (ms) for DXGI OutputDuplication reacquisition.
+pub fn compute_dxgi_retry_backoff_ms(consecutive_failures: u32) -> u64 {
+    match consecutive_failures {
+        0 => 0,
+        1 => 500,
+        2 => 1000,
+        3 => 2000,
+        _ => 4000,
+    }
+}
 
 #[derive(Clone)]
 struct LatestBinaryFrame {
@@ -53,9 +66,36 @@ pub fn get_capture_backend_diag() -> (bool, String) {
 }
 
 static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+static WORKER_PARKED: AtomicBool = AtomicBool::new(false);
+static POWER_SUSPENDED: AtomicBool = AtomicBool::new(false);
+static DXGI_RESET_REQUESTED: AtomicBool = AtomicBool::new(false);
 static TARGET_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static LAST_POLL_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_power_suspended(suspended: bool) {
+    POWER_SUSPENDED.store(suspended, Ordering::SeqCst);
+    if !suspended {
+        DXGI_RESET_REQUESTED.store(true, Ordering::SeqCst);
+        wake_worker();
+    } else if WORKER_STARTED.load(Ordering::SeqCst) {
+        DXGI_ACTIVE.store(false, Ordering::SeqCst);
+        let (lock, cvar) = wake_pair();
+        if let Ok(mut woken) = lock.lock() {
+            *woken = true;
+            cvar.notify_all();
+        }
+    }
+}
+
+pub fn is_power_suspended() -> bool {
+    POWER_SUSPENDED.load(Ordering::SeqCst)
+}
+
+pub fn request_dxgi_reset() {
+    DXGI_RESET_REQUESTED.store(true, Ordering::SeqCst);
+    wake_worker();
+}
 
 fn latest_slot() -> &'static Mutex<Option<LatestBinaryFrame>> {
     static SLOT: OnceLock<Mutex<Option<LatestBinaryFrame>>> = OnceLock::new();
@@ -371,6 +411,7 @@ struct DxgiCapturer {
     has_initial_frame: bool,
     last_copy_roi: (u32, u32, u32, u32),
     last_retry_at: Option<Instant>,
+    consecutive_failures: u32,
 }
 
 impl DxgiCapturer {
@@ -386,6 +427,7 @@ impl DxgiCapturer {
             has_initial_frame: false,
             last_copy_roi: (0, 0, 0, 0),
             last_retry_at: None,
+            consecutive_failures: 0,
         }
     }
 
@@ -404,12 +446,20 @@ impl DxgiCapturer {
         {
             return true;
         }
-        if let Some(t) = self.last_retry_at {
-            if t.elapsed() < Duration::from_millis(500) {
-                return false;
+        if self.output_rect != mon {
+            self.consecutive_failures = 0;
+            self.last_retry_at = None;
+        }
+        let backoff_ms = compute_dxgi_retry_backoff_ms(self.consecutive_failures);
+        if backoff_ms > 0 {
+            if let Some(t) = self.last_retry_at {
+                if t.elapsed() < Duration::from_millis(backoff_ms) {
+                    return false;
+                }
             }
         }
         self.last_retry_at = Some(Instant::now());
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         self.reset_duplication();
         self.staging = None;
         self.staging_w = 0;
@@ -512,6 +562,7 @@ impl DxgiCapturer {
             self.context = Some(context);
             self.output_rect = desc.DesktopCoordinates;
             self.dupl = Some(dupl);
+            self.consecutive_failures = 0;
             DXGI_ACTIVE.store(true, Ordering::SeqCst);
             set_last_dxgi_err("ok".into());
             true
@@ -680,16 +731,30 @@ fn make_unchanged_packet(seq: u64, avg_luma: f32, capture_us: u32) -> Vec<u8> {
     pkt
 }
 
+pub fn wake_worker() {
+    if !WORKER_STARTED.load(Ordering::SeqCst) {
+        return;
+    }
+    LAST_POLL_EPOCH_MS.store(now_epoch_ms(), Ordering::SeqCst);
+    let (lock, cvar) = wake_pair();
+    if let Ok(mut woken) = lock.lock() {
+        *woken = true;
+        cvar.notify_all();
+    }
+}
+
 pub fn ensure_worker_started(hwnd: HWND) {
     TARGET_HWND_RAW.store(hwnd.0 as isize, Ordering::SeqCst);
     LAST_POLL_EPOCH_MS.store(now_epoch_ms(), Ordering::SeqCst);
     ACTIVE_REQUESTED.store(true, Ordering::SeqCst);
 
     if WORKER_STARTED.swap(true, Ordering::SeqCst) {
-        let (lock, cvar) = wake_pair();
-        if let Ok(mut woken) = lock.lock() {
-            *woken = true;
-            cvar.notify_all();
+        if WORKER_PARKED.load(Ordering::SeqCst) {
+            let (lock, cvar) = wake_pair();
+            if let Ok(mut woken) = lock.lock() {
+                *woken = true;
+                cvar.notify_all();
+            }
         }
         return;
     }
@@ -740,19 +805,41 @@ fn worker_loop() {
             break;
         }
 
+        if POWER_SUSPENDED.load(Ordering::SeqCst) {
+            dxgi.reset_duplication();
+            WORKER_PARKED.store(true, Ordering::SeqCst);
+            let (lock, cvar) = wake_pair();
+            if let Ok(mut woken) = lock.lock() {
+                *woken = false;
+                drop(cvar.wait_while(woken, |w| {
+                    !*w && POWER_SUSPENDED.load(Ordering::SeqCst) && !win32_shell::is_shutdown_in_progress()
+                }));
+            }
+            WORKER_PARKED.store(false, Ordering::SeqCst);
+            continue;
+        }
+
+        if DXGI_RESET_REQUESTED.swap(false, Ordering::SeqCst) {
+            dxgi.reset_duplication();
+            dxgi.consecutive_failures = 0;
+            dxgi.last_retry_at = None;
+        }
+
         let hwnd_raw = TARGET_HWND_RAW.load(Ordering::SeqCst);
         let hwnd = HWND(hwnd_raw as *mut c_void);
         let age_ms = now_epoch_ms().saturating_sub(LAST_POLL_EPOCH_MS.load(Ordering::SeqCst));
         let is_visible = !hwnd.0.is_null() && unsafe { IsWindowVisible(hwnd).as_bool() };
 
-        if !ACTIVE_REQUESTED.load(Ordering::SeqCst) || !is_visible || age_ms > 500 {
+        if !ACTIVE_REQUESTED.load(Ordering::SeqCst) || !is_visible || age_ms > POLL_INACTIVE_PARK_MS {
+            WORKER_PARKED.store(true, Ordering::SeqCst);
             let (lock, cvar) = wake_pair();
             if let Ok(mut woken) = lock.lock() {
                 *woken = false;
-                let _ = cvar.wait_timeout_while(woken, Duration::from_millis(80), |w| {
+                drop(cvar.wait_while(woken, |w| {
                     !*w && !win32_shell::is_shutdown_in_progress()
-                });
+                }));
             }
+            WORKER_PARKED.store(false, Ordering::SeqCst);
             continue;
         }
 
@@ -797,7 +884,9 @@ fn worker_loop() {
             win32_shell::compute_backdrop_capture_rect(wr, mon, phys_dock_h, is_top, exclude_cap);
         let roi = (sx, sy, sw, sh, exclude_cap);
 
-        // AcquireNextFrame(16) blocks cleanly in kernel up to 16ms when idle, waking immediately on DWM frame present.
+        // AcquireNextFrame blocks in kernel and wakes immediately on DWM frame present.
+        // Once an initial frame is cached, a 150ms timeout avoids 62Hz idle wakeups with 0ms drag latency.
+        let wait_ms = if dxgi.has_initial_frame { 150 } else { 16 };
         let dxgi_res = dxgi.acquire_and_read(
             mon,
             sx,
@@ -806,7 +895,7 @@ fn worker_loop() {
             sh,
             dst_w,
             dst_h,
-            16,
+            wait_ms,
             &mut rgba_scratch,
         );
 
@@ -828,8 +917,9 @@ fn worker_loop() {
                 let res = gdi.capture_into(sx, sy, sw, sh, dst_w, dst_h, &mut rgba_scratch);
                 let work_us = t_gdi.elapsed().as_micros() as u32;
                 let elapsed = t_gdi.elapsed();
-                if elapsed < Duration::from_millis(12) {
-                    std::thread::sleep(Duration::from_millis(12) - elapsed);
+                let target_interval = Duration::from_millis(GDI_FALLBACK_INTERVAL_MS);
+                if elapsed < target_interval {
+                    std::thread::sleep(target_interval - elapsed);
                 }
                 let Some(luma) = res else {
                     continue;
@@ -885,6 +975,9 @@ pub fn try_get_cached_binary_packet(hwnd: HWND, last_seq: u64) -> Option<Vec<u8>
 /// Returns ONLY 24 bytes when `seq === last_seq` (desktop pixels unchanged),
 /// or `[24-byte header + raw RGBA]` whenever a newer frame is ready.
 pub fn get_backdrop_binary_packet(hwnd: HWND, last_seq: u64) -> Vec<u8> {
+    if POWER_SUSPENDED.load(Ordering::SeqCst) {
+        return make_unchanged_packet(last_seq, 0.25, 0);
+    }
     ensure_worker_started(hwnd);
 
     if let Ok(slot) = latest_slot().lock() {
@@ -972,5 +1065,16 @@ mod tests {
         let mut b = a.clone();
         b[12345] = 129;
         assert_ne!(fast_hash64(&a), fast_hash64(&b));
+    }
+
+    #[test]
+    fn dxgi_retry_backoff_is_bounded_and_gdi_interval_is_20_to_30hz() {
+        assert_eq!(compute_dxgi_retry_backoff_ms(0), 0);
+        assert_eq!(compute_dxgi_retry_backoff_ms(1), 500);
+        assert_eq!(compute_dxgi_retry_backoff_ms(2), 1000);
+        assert_eq!(compute_dxgi_retry_backoff_ms(3), 2000);
+        assert_eq!(compute_dxgi_retry_backoff_ms(10), 4000);
+        let gdi_hz = 1000.0 / (GDI_FALLBACK_INTERVAL_MS as f64);
+        assert!((20.0..=30.0).contains(&gdi_hz), "unexpected GDI Hz: {gdi_hz}");
     }
 }

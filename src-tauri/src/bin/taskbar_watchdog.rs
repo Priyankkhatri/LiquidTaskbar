@@ -2,12 +2,13 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetHandleInformation, BOOL, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
@@ -26,6 +27,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 static RECOVERED: AtomicBool = AtomicBool::new(false);
 static mut SAVED_WORK_AREA: Option<RECT> = None;
 static mut DOCK_HWND_RAW: isize = 0;
+static EXTRA_WORK_AREAS: OnceLock<Mutex<Vec<RECT>>> = OnceLock::new();
+
+fn extra_work_areas() -> &'static Mutex<Vec<RECT>> {
+    EXTRA_WORK_AREAS.get_or_init(|| Mutex::new(Vec::new()))
+}
 
 unsafe extern "system" fn collect_trays_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let mut class_buf = [0u16; 128];
@@ -116,6 +122,28 @@ fn recover_taskbar_and_workarea() {
                 Some(&mut rect as *mut RECT as *mut c_void),
                 SPIF_SENDCHANGE,
             );
+        }
+        if let Ok(extras) = extra_work_areas().lock() {
+            for &saved in extras.iter() {
+                let cx = saved.left + (saved.right - saved.left) / 2;
+                let cy = saved.top + (saved.bottom - saved.top) / 2;
+                let mon = MonitorFromPoint(POINT { x: cx, y: cy }, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let mut rect = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    clamp_work_area_to_monitor(saved, mi.rcMonitor)
+                } else {
+                    saved
+                };
+                let _ = SystemParametersInfoW(
+                    SPI_SETWORKAREA,
+                    0,
+                    Some(&mut rect as *mut RECT as *mut c_void),
+                    SPIF_SENDCHANGE,
+                );
+            }
         }
     }
 }
@@ -215,6 +243,14 @@ fn main() {
             }
             "--work-area" if i + 1 < args.len() => {
                 work_area = parse_rect(&args[i + 1]);
+                i += 2;
+            }
+            "--extra-work-area" if i + 1 < args.len() => {
+                if let Some(r) = parse_rect(&args[i + 1]) {
+                    if let Ok(mut extras) = extra_work_areas().lock() {
+                        extras.push(r);
+                    }
+                }
                 i += 2;
             }
             "--stop-event" if i + 1 < args.len() => {

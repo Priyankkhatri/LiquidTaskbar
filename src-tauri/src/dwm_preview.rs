@@ -40,6 +40,132 @@ static PREVIEW_HOST_CREATIONS: AtomicU64 = AtomicU64::new(0);
 static THUMB_REG_TOTAL: AtomicU64 = AtomicU64::new(0);
 static THUMB_UNREG_TOTAL: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewLatencyDiag {
+    pub completed: bool,
+    pub hover_eligible_ms: Option<f64>,
+    pub dwell_complete_ms: Option<f64>,
+    pub create_request_ms: Option<f64>,
+    pub native_build_start_ms: Option<f64>,
+    pub native_build_done_ms: Option<f64>,
+    pub window_shown_ms: Option<f64>,
+    pub react_ready_ms: Option<f64>,
+    pub session_consumed_ms: Option<f64>,
+    pub dwm_registered_ms: Option<f64>,
+    pub total_from_hover_ms: Option<f64>,
+    pub total_from_dwell_ms: Option<f64>,
+}
+
+#[derive(Default)]
+struct LatencyTraceState {
+    origin: Option<std::time::Instant>,
+    completed: bool,
+    hover_eligible_ms: Option<f64>,
+    dwell_complete_ms: Option<f64>,
+    create_request_ms: Option<f64>,
+    native_build_start_ms: Option<f64>,
+    native_build_done_ms: Option<f64>,
+    window_shown_ms: Option<f64>,
+    react_ready_ms: Option<f64>,
+    session_consumed_ms: Option<f64>,
+    dwm_registered_ms: Option<f64>,
+}
+
+fn latency_trace() -> &'static Mutex<LatencyTraceState> {
+    static TRACE: OnceLock<Mutex<LatencyTraceState>> = OnceLock::new();
+    TRACE.get_or_init(|| Mutex::new(LatencyTraceState::default()))
+}
+
+pub fn mark_preview_stage(stage: &str) {
+    if let Ok(mut st) = latency_trace().lock() {
+        if st.completed {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let origin = *st.origin.get_or_insert(now);
+        let ms = (now - origin).as_secs_f64() * 1000.0;
+        let ms = (ms * 100.0).round() / 100.0;
+        match stage {
+            "hover_eligible" => {
+                if st.hover_eligible_ms.is_none() {
+                    st.hover_eligible_ms = Some(ms);
+                }
+            }
+            "dwell_complete" => {
+                if st.dwell_complete_ms.is_none() {
+                    st.dwell_complete_ms = Some(ms);
+                }
+            }
+            "create_request" => {
+                if st.create_request_ms.is_none() {
+                    st.create_request_ms = Some(ms);
+                }
+            }
+            "native_build_start" => {
+                if st.native_build_start_ms.is_none() {
+                    st.native_build_start_ms = Some(ms);
+                }
+            }
+            "native_build_done" => {
+                if st.native_build_done_ms.is_none() {
+                    st.native_build_done_ms = Some(ms);
+                }
+            }
+            "window_shown" => {
+                if st.window_shown_ms.is_none() {
+                    st.window_shown_ms = Some(ms);
+                }
+            }
+            "react_ready" => {
+                if st.react_ready_ms.is_none() {
+                    st.react_ready_ms = Some(ms);
+                }
+            }
+            "session_consumed" => {
+                if st.session_consumed_ms.is_none() {
+                    st.session_consumed_ms = Some(ms);
+                }
+            }
+            "dwm_registered" => {
+                if st.dwm_registered_ms.is_none() {
+                    st.dwm_registered_ms = Some(ms);
+                    st.completed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn get_preview_latency_diag() -> PreviewLatencyDiag {
+    let Ok(st) = latency_trace().lock() else {
+        return PreviewLatencyDiag::default();
+    };
+    let total_from_hover_ms = match (st.dwm_registered_ms, st.hover_eligible_ms) {
+        (Some(d), Some(h)) => Some(((d - h) * 100.0).round() / 100.0),
+        _ => st.dwm_registered_ms,
+    };
+    let total_from_dwell_ms = match (st.dwm_registered_ms, st.dwell_complete_ms) {
+        (Some(d), Some(dw)) => Some(((d - dw) * 100.0).round() / 100.0),
+        _ => None,
+    };
+    PreviewLatencyDiag {
+        completed: st.completed,
+        hover_eligible_ms: st.hover_eligible_ms,
+        dwell_complete_ms: st.dwell_complete_ms,
+        create_request_ms: st.create_request_ms,
+        native_build_start_ms: st.native_build_start_ms,
+        native_build_done_ms: st.native_build_done_ms,
+        window_shown_ms: st.window_shown_ms,
+        react_ready_ms: st.react_ready_ms,
+        session_consumed_ms: st.session_consumed_ms,
+        dwm_registered_ms: st.dwm_registered_ms,
+        total_from_hover_ms,
+        total_from_dwell_ms,
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewSlotSpec {
@@ -408,6 +534,14 @@ unsafe fn apply_thumbnail_sync_on_host(host_hwnd: HWND) {
         if SetWindowRgn(host_hwnd, combined_rgn, true) == 0 {
             let _ = DeleteObject(combined_rgn);
         }
+    }
+    if !payload.slots.is_empty()
+        && active_thumbs()
+            .lock()
+            .map(|t| !t.is_empty())
+            .unwrap_or(false)
+    {
+        mark_preview_stage("dwm_registered");
     }
 }
 

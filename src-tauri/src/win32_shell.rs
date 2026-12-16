@@ -10,8 +10,8 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, BOOL, DUPLICATE_HANDLE_OPTIONS, HANDLE, HWND, LPARAM, POINT,
-    RECT, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, DuplicateHandle, BOOL, DUPLICATE_HANDLE_OPTIONS, HANDLE, HWND, LPARAM, LRESULT,
+    POINT, RECT, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
@@ -31,23 +31,27 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
-    SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
-    ABM_SETPOS, ABS_AUTOHIDE, APPBARDATA,
+    DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass, ABE_BOTTOM, ABE_TOP,
+    ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetCursorPos, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, SendMessageTimeoutW,
     SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow, ShowWindowAsync,
-    SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE,
-    SPI_GETWORKAREA, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_NULL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
+    PBT_APMSUSPEND, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY, WM_NULL, WM_POWERBROADCAST, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
+use tauri::Emitter;
 
 pub fn set_dock_visible(hwnd: HWND, visible: bool) {
     unsafe {
         let currently_visible = IsWindowVisible(hwnd).as_bool();
         if visible && !currently_visible {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            crate::backdrop_capture::wake_worker();
         } else if !visible && currently_visible {
             crate::win32_windows::hide_dock_tooltip();
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1038,6 +1042,161 @@ pub fn install_taskbar_recovery_hooks(dock_hwnd: HWND) {
     }));
 }
 
+const LIFECYCLE_SUBCLASS_ID: usize = 0x4C54_4231;
+static LIFECYCLE_SUBCLASS_INSTALLED: AtomicBool = AtomicBool::new(false);
+static SUSPEND_COUNT: AtomicU64 = AtomicU64::new(0);
+static RESUME_COUNT: AtomicU64 = AtomicU64::new(0);
+static DISPLAY_CHANGE_COUNT: AtomicU64 = AtomicU64::new(0);
+static DPI_CHANGE_COUNT: AtomicU64 = AtomicU64::new(0);
+static LIFECYCLE_APP_HANDLE: OnceLock<Mutex<Option<tauri::AppHandle>>> = OnceLock::new();
+
+fn lifecycle_app_handle() -> &'static Mutex<Option<tauri::AppHandle>> {
+    LIFECYCLE_APP_HANDLE.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct LifecycleDiag {
+    pub subclass_installed: bool,
+    pub power_suspended: bool,
+    pub suspend_count: u64,
+    pub resume_count: u64,
+    pub display_change_count: u64,
+    pub dpi_change_count: u64,
+}
+
+pub fn get_lifecycle_diag() -> LifecycleDiag {
+    LifecycleDiag {
+        subclass_installed: LIFECYCLE_SUBCLASS_INSTALLED.load(Ordering::SeqCst),
+        power_suspended: crate::backdrop_capture::is_power_suspended(),
+        suspend_count: SUSPEND_COUNT.load(Ordering::SeqCst),
+        resume_count: RESUME_COUNT.load(Ordering::SeqCst),
+        display_change_count: DISPLAY_CHANGE_COUNT.load(Ordering::SeqCst),
+        dpi_change_count: DPI_CHANGE_COUNT.load(Ordering::SeqCst),
+    }
+}
+
+pub fn handle_power_suspend() {
+    SUSPEND_COUNT.fetch_add(1, Ordering::SeqCst);
+    crate::backdrop_capture::set_power_suspended(true);
+}
+
+pub fn handle_power_resume(hwnd: HWND) {
+    RESUME_COUNT.fetch_add(1, Ordering::SeqCst);
+    crate::backdrop_capture::set_power_suspended(false);
+    if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
+        return;
+    }
+    if NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst) {
+        if let Ok(_guard) = taskbar_op_lock().lock() {
+            if NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst)
+                && !SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst)
+            {
+                unsafe {
+                    if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+                        if !primary.0.is_null() && is_window_responsive(primary) {
+                            let _ = ShowWindow(primary, SW_HIDE);
+                        }
+                    }
+                }
+                let is_appbar = last_layout()
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|l| l.mode.eq_ignore_ascii_case("appbar")))
+                    .unwrap_or(false);
+                if !is_appbar {
+                    expand_work_area_to_fullscreen();
+                }
+            }
+        }
+    }
+    if !hwnd.0.is_null() {
+        let _ = reposition_dock_if_display_changed(hwnd);
+    }
+    if let Ok(g) = lifecycle_app_handle().lock() {
+        if let Some(ref app) = *g {
+            let _ = app.emit("dock-env-refresh", ());
+        }
+    }
+}
+
+pub fn handle_display_or_dpi_change(hwnd: HWND, is_dpi: bool) {
+    if is_dpi {
+        DPI_CHANGE_COUNT.fetch_add(1, Ordering::SeqCst);
+    } else {
+        DISPLAY_CHANGE_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+    if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
+        return;
+    }
+    crate::backdrop_capture::request_dxgi_reset();
+    crate::dwm_preview::hide_preview_host(HWND::default());
+    if !hwnd.0.is_null() {
+        let _ = reposition_dock_if_display_changed(hwnd);
+    }
+    if let Ok(g) = lifecycle_app_handle().lock() {
+        if let Some(ref app) = *g {
+            let _ = app.emit("dock-env-refresh", ());
+        }
+    }
+}
+
+unsafe extern "system" fn dock_lifecycle_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    u_id_subclass: usize,
+    _dw_ref_data: usize,
+) -> LRESULT {
+    match msg {
+        WM_POWERBROADCAST => {
+            let ev = wparam.0 as u32;
+            if ev == PBT_APMSUSPEND {
+                handle_power_suspend();
+            } else if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+                handle_power_resume(hwnd);
+            }
+        }
+        WM_DISPLAYCHANGE => {
+            handle_display_or_dpi_change(hwnd, false);
+        }
+        WM_DPICHANGED => {
+            handle_display_or_dpi_change(hwnd, true);
+        }
+        WM_NCDESTROY => {
+            LIFECYCLE_SUBCLASS_INSTALLED.store(false, Ordering::SeqCst);
+            let _ = RemoveWindowSubclass(hwnd, Some(dock_lifecycle_subclass_proc), u_id_subclass);
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+pub fn install_window_lifecycle_subclass(dock_hwnd: HWND, app: tauri::AppHandle) {
+    if dock_hwnd.0.is_null() {
+        return;
+    }
+    if let Ok(mut g) = lifecycle_app_handle().lock() {
+        *g = Some(app);
+    }
+    if LIFECYCLE_SUBCLASS_INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let ok = unsafe {
+        SetWindowSubclass(
+            dock_hwnd,
+            Some(dock_lifecycle_subclass_proc),
+            LIFECYCLE_SUBCLASS_ID,
+            0,
+        )
+        .as_bool()
+    };
+    if !ok {
+        LIFECYCLE_SUBCLASS_INSTALLED.store(false, Ordering::SeqCst);
+    }
+}
+
 pub struct TaskbarRestoreGuard;
 
 impl Drop for TaskbarRestoreGuard {
@@ -1433,6 +1592,24 @@ mod tests {
         assert!(r1.complete);
         assert!(r2.complete);
         assert!(r1.displays.iter().any(|d| d.class_name == "Shell_TrayWnd" && d.visible_after));
+    }
+
+    #[test]
+    fn lifecycle_power_display_and_dpi_handlers_are_idempotent() {
+        let before = get_lifecycle_diag();
+        handle_power_suspend();
+        assert!(crate::backdrop_capture::is_power_suspended());
+        handle_power_suspend();
+        assert!(crate::backdrop_capture::is_power_suspended());
+        handle_power_resume(HWND::default());
+        assert!(!crate::backdrop_capture::is_power_suspended());
+        handle_display_or_dpi_change(HWND::default(), false);
+        handle_display_or_dpi_change(HWND::default(), true);
+        let after = get_lifecycle_diag();
+        assert!(after.suspend_count >= before.suspend_count + 2);
+        assert!(after.resume_count >= before.resume_count + 1);
+        assert!(after.display_change_count >= before.display_change_count + 1);
+        assert!(after.dpi_change_count >= before.dpi_change_count + 1);
     }
 
     #[test]

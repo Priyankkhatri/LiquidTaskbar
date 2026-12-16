@@ -1,7 +1,10 @@
+import type { MotionProfileName } from "./motion/MotionProfile";
+
 export type DockMode = "floating" | "appbar";
 export type DockEdge = "bottom" | "top";
 export type BlurMode = "none" | "acrylic" | "blur";
 export type GlassRendererMode = "canvas" | "webgl";
+export type MotionProfile = MotionProfileName;
 export type ThemePresetName = "Clear Glass" | "Smoked Glass" | "Ice Crystal" | "Pure Minimal";
 
 export interface ThemeConfig {
@@ -9,6 +12,7 @@ export interface ThemeConfig {
   dockMode: DockMode;
   dockEdge: DockEdge;
   blurMode: BlurMode;
+  motionProfile: MotionProfile;
   hideNativeTaskbar: boolean;
   hideOnFullscreen: boolean;
   autoHide: boolean;
@@ -39,6 +43,7 @@ export interface DockAppItem {
   hwnd?: number;
   isActive?: boolean;
   isPinned?: boolean;
+  needsAttention?: boolean;
   iconDataUrl?: string;
 }
 
@@ -49,16 +54,67 @@ export interface PinnedApp {
   iconDataUrl?: string;
 }
 
+export interface PreviewWindowInfo {
+  id: string;
+  hwnd: number;
+  effectiveHwnd: number;
+  title: string;
+  processName: string;
+  exePath: string;
+  isActive: boolean;
+  isMinimized: boolean;
+  monitorLeft: number;
+  monitorTop: number;
+  monitorRight: number;
+  monitorBottom: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  iconDataUrl?: string;
+}
+
+export interface PreviewSlotSpec {
+  hwnd: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  radius: number;
+  opacity?: number;
+}
+
+export interface PreviewSessionPayload {
+  open: boolean;
+  requestId: number;
+  appTitle: string;
+  processName: string;
+  iconDataUrl?: string;
+  windows: PreviewWindowInfo[];
+  motionProfile: MotionProfile;
+  reducedMotion: boolean;
+  isLightBackdrop: boolean;
+  isTopEdge: boolean;
+}
+
+export interface PreviewDiagnostics {
+  hostHwnd: number;
+  hostCreations: number;
+  activeThumbnails: number;
+  registrationsTotal: number;
+  unregistrationsTotal: number;
+  activeSources: number[];
+}
+
 export const THEME_PRESETS: Record<string, Partial<ThemeConfig>> = {
   "Clear Glass": {
     presetName: "Clear Glass",
     blurMode: "acrylic",
+    motionProfile: "expressive",
     glassOpacity: 0.02,
     tintColor: "#ffffff",
     accentColor: "#ffffff",
     borderOpacity: 0.14,
     cornerRadius: 30,
-    magnification: 1.16,
+    magnification: 1.20,
     springStiffness: 420,
     springDamping: 38,
     refractionStrength: 6,
@@ -66,12 +122,13 @@ export const THEME_PRESETS: Record<string, Partial<ThemeConfig>> = {
   "Smoked Glass": {
     presetName: "Smoked Glass",
     blurMode: "none",
+    motionProfile: "balanced",
     glassOpacity: 0.24,
     tintColor: "#0a0d12",
     accentColor: "#e2e8f0",
     borderOpacity: 0.14,
     cornerRadius: 28,
-    magnification: 1.12,
+    magnification: 1.14,
     springStiffness: 420,
     springDamping: 38,
     refractionStrength: 4,
@@ -79,12 +136,13 @@ export const THEME_PRESETS: Record<string, Partial<ThemeConfig>> = {
   "Ice Crystal": {
     presetName: "Ice Crystal",
     blurMode: "none",
+    motionProfile: "expressive",
     glassOpacity: 0.16,
     tintColor: "#f8fafc",
     accentColor: "#ffffff",
     borderOpacity: 0.24,
     cornerRadius: 30,
-    magnification: 1.14,
+    magnification: 1.18,
     springStiffness: 420,
     springDamping: 38,
     refractionStrength: 7,
@@ -92,6 +150,7 @@ export const THEME_PRESETS: Record<string, Partial<ThemeConfig>> = {
   "Pure Minimal": {
     presetName: "Pure Minimal",
     blurMode: "none",
+    motionProfile: "subtle",
     glassOpacity: 0.12,
     tintColor: "#14161a",
     accentColor: "#f4f4f5",
@@ -111,6 +170,7 @@ export const DEFAULT_THEME: ThemeConfig = {
   dockMode: "floating",
   dockEdge: "bottom",
   blurMode: "acrylic",
+  motionProfile: "expressive",
   hideNativeTaskbar: true,
   hideOnFullscreen: true,
   autoHide: false,
@@ -127,7 +187,7 @@ export const DEFAULT_THEME: ThemeConfig = {
   cornerRadius: 30,
   dockHeight: 60,
   marginBottom: 10,
-  magnification: 1.16,
+  magnification: 1.20,
   springStiffness: 420,
   springDamping: 38,
   refractionStrength: 6,

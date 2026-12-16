@@ -158,8 +158,77 @@ async fn enumerate_app_windows(
     .unwrap_or_default()
 }
 
+static PREVIEW_CREATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static LATEST_PREVIEW_SESSION: std::sync::OnceLock<std::sync::Mutex<Option<serde_json::Value>>> =
+    std::sync::OnceLock::new();
+
+fn latest_preview_session() -> &'static std::sync::Mutex<Option<serde_json::Value>> {
+    LATEST_PREVIEW_SESSION.get_or_init(|| std::sync::Mutex::new(None))
+}
+
 #[tauri::command]
-fn position_and_show_preview_window(
+fn cache_preview_session(payload: serde_json::Value) {
+    if let Ok(mut g) = latest_preview_session().lock() {
+        *g = Some(payload);
+    }
+}
+
+#[tauri::command]
+fn get_latest_preview_session() -> Option<serde_json::Value> {
+    latest_preview_session().lock().ok().and_then(|g| g.clone())
+}
+
+fn clear_cached_preview_session() {
+    if let Ok(mut g) = latest_preview_session().lock() {
+        *g = None;
+    }
+}
+
+fn ensure_preview_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+    if win32_shell::is_shutdown_in_progress() {
+        return None;
+    }
+    if let Some(existing) = app.get_webview_window("preview") {
+        return Some(existing);
+    }
+
+    let _guard = PREVIEW_CREATE_LOCK.lock().ok()?;
+    if win32_shell::is_shutdown_in_progress() {
+        return None;
+    }
+    if let Some(existing) = app.get_webview_window("preview") {
+        return Some(existing);
+    }
+
+    let pw = WebviewWindowBuilder::new(
+        app,
+        "preview",
+        WebviewUrl::App("index.html?window=preview".into()),
+    )
+    .title("LiquidTaskbarPreview")
+    .inner_size(360.0, 200.0)
+    .resizable(false)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .shadow(false)
+    .focusable(false)
+    .visible(false)
+    .build()
+    .ok()?;
+
+    if let Ok(h) = pw.hwnd() {
+        let phwnd = HWND(h.0);
+        win32_shell::apply_toolwindow_style(phwnd);
+        let exclude_cap = win32_shell::get_backdrop_config().4;
+        win32_shell::sync_hwnd_capture_affinity(phwnd, exclude_cap);
+    }
+    Some(pw)
+}
+
+#[tauri::command]
+async fn position_and_show_preview_window(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     rel_icon_center_x: f64,
@@ -169,26 +238,33 @@ fn position_and_show_preview_window(
     height: i32,
     is_top_edge: bool,
 ) -> Option<[i32; 4]> {
-    let dock_hwnd = window
+    let dock_hwnd_raw = window
         .hwnd()
         .ok()
-        .map(|h| HWND(h.0))
-        .or_else(|| get_main_hwnd(&app))
-        .unwrap_or(HWND(std::ptr::null_mut()));
-    let preview_win = app.get_webview_window("preview")?;
-    let preview_hwnd = preview_win.hwnd().ok().map(|h| HWND(h.0))?;
-    let _ = preview_win.show();
-    dwm_preview::position_preview_window(
-        dock_hwnd,
-        preview_hwnd,
-        rel_icon_center_x,
-        rel_dock_top,
-        rel_dock_bottom,
-        width,
-        height,
-        is_top_edge,
-    )
-    .map(|r| [r.left, r.top, r.right, r.bottom])
+        .map(|h| h.0 as isize)
+        .or_else(|| get_main_hwnd(&app).map(|h| h.0 as isize))
+        .unwrap_or(0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let dock_hwnd = HWND(dock_hwnd_raw as *mut std::ffi::c_void);
+        let preview_win = ensure_preview_window(&app)?;
+        let preview_hwnd = preview_win.hwnd().ok().map(|h| HWND(h.0))?;
+        let rect = dwm_preview::position_preview_window(
+            dock_hwnd,
+            preview_hwnd,
+            rel_icon_center_x,
+            rel_dock_top,
+            rel_dock_bottom,
+            width,
+            height,
+            is_top_edge,
+        )
+        .map(|r| [r.left, r.top, r.right, r.bottom]);
+        let _ = preview_win.show();
+        rect
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[tauri::command]
@@ -205,6 +281,7 @@ fn sync_dwm_preview_slots(
 
 #[tauri::command]
 fn hide_window_previews(app: tauri::AppHandle) {
+    clear_cached_preview_session();
     let preview_hwnd = get_preview_hwnd(&app).unwrap_or(HWND(std::ptr::null_mut()));
     dwm_preview::hide_preview_host(preview_hwnd);
     if let Some(pw) = app.get_webview_window("preview") {
@@ -216,6 +293,7 @@ fn hide_window_previews(app: tauri::AppHandle) {
 fn activate_preview_window(app: tauri::AppHandle, hwnd: isize) -> bool {
     let ok = win32_windows::activate_preview_window(hwnd);
     if ok {
+        clear_cached_preview_session();
         let preview_hwnd = get_preview_hwnd(&app).unwrap_or(HWND(std::ptr::null_mut()));
         dwm_preview::hide_preview_host(preview_hwnd);
         if let Some(pw) = app.get_webview_window("preview") {
@@ -576,6 +654,8 @@ pub fn run() {
             close_window,
             minimize_window,
             enumerate_app_windows,
+            cache_preview_session,
+            get_latest_preview_session,
             position_and_show_preview_window,
             sync_dwm_preview_slots,
             hide_window_previews,
@@ -608,9 +688,6 @@ pub fn run() {
             debug_write_qa_metrics
         ])
         .setup(|app| {
-            if let Some(phwnd) = get_preview_hwnd(app.handle()) {
-                win32_shell::apply_toolwindow_style(phwnd);
-            }
             if let Some(hwnd) = get_main_hwnd(app.handle()) {
                 win32_shell::install_taskbar_recovery_hooks(hwnd);
                 win32_shell::install_window_lifecycle_subclass(hwnd, app.handle().clone());
@@ -743,6 +820,7 @@ pub fn run() {
         } if label == "main" => {
             window_intelligence::stop_window_intelligence();
             dwm_preview::shutdown_preview_host();
+            clear_cached_preview_session();
             win32_windows::stop_outside_click_hook();
             win32_shell::restore_shell_on_termination();
             backdrop_capture::stop_worker();
@@ -751,6 +829,7 @@ pub fn run() {
         RunEvent::Exit => {
             window_intelligence::stop_window_intelligence();
             dwm_preview::shutdown_preview_host();
+            clear_cached_preview_session();
             win32_windows::stop_outside_click_hook();
             win32_shell::restore_shell_on_termination();
             backdrop_capture::stop_worker();

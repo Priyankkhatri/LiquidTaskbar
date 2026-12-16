@@ -75,4 +75,9 @@ assert(resetResult.blurMode === "acrylic", "Reset to Defaults must restore acryl
 // 6. Pinned apps key uses a completely separate storage key and is untouched by theme migration
 assert(!migSrc.includes("liquid_taskbar_pinned"), "Theme migration must not touch pinned applications key");
 
-console.log("Theme defaults & one-time Acrylic migration test passed (6/6 cases verified)");
+// 7 & 8. Corrupt storage sanitization guarantees (Stage 7.0 BUG-706 regression check)
+const hookSrc = fs.readFileSync(path.join(root, "src/hooks/usePersistentState.ts"), "utf8");
+assert(hookSrc.includes("isPlainObject") && hookSrc.includes("Array.isArray(fallback)"), "usePersistentState must validate plain objects vs arrays");
+assert(migSrc.includes("sanitizeThemeConfig") && migSrc.includes("sanitizePinnedApps"), "themeMigration must export config & pinned app sanitizers");
+
+console.log("Theme defaults, Acrylic migration & schema sanitization test passed (8/8 cases verified)");

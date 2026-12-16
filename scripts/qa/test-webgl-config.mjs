@@ -24,21 +24,25 @@ assert(configSrc.includes("fresnel: 0.7"), "Expected starting fresnel 0.7");
 assert(configSrc.includes("edgeHighlight: 0.08"), "Expected starting edgeHighlight 0.08");
 assert(configSrc.includes("distortion: 0.005"), "Expected starting distortion 0.005");
 assert(configSrc.includes("blurAmount:"), "Expected configurable blurAmount");
+for (const sym2 of ["u_hoverMix", "u_hoverIntensity", "coreMask", "tirGroove"]) {
+  assert(shaderSrc.includes(sym2), `Missing Phase 2 GLSL symbol ${sym2} in FS_GLASS`);
+}
 
 // Validate NO reversed-edge smoothstep(edge0, edge1, x) calls where constant edge0 >= edge1
 const smoothCalls = [...shaderSrc.matchAll(/smoothstep\(\s*([^,]+?)\s*,\s*([^,]+?)\s*,/g)];
-assert(smoothCalls.length >= 5, `Expected >= 5 smoothstep calls, found ${smoothCalls.length}`);
+assert(smoothCalls.length >= 10, `Expected >= 10 smoothstep calls, found ${smoothCalls.length}`);
 const scopeVars = {
-  borderWidth: 1.4,
+  borderWidth: 1.25,
   zR: 16.0,
+  "max(maxD * 0.28, 0.001)": 8.4,
   "max(maxD * 0.42, 0.001)": 12.6,
 };
 function evalBound(expr) {
   const cleaned = expr.trim();
   if (cleaned in scopeVars) return scopeVars[cleaned];
   if (/^-?[0-9]+(\.[0-9]+)?$/.test(cleaned)) return Number(cleaned);
-  if (/^-borderWidth\s*-\s*1\.0$/.test(cleaned)) return -1.4 - 1.0;
-  if (/^-borderWidth$/.test(cleaned)) return -1.4;
+  if (/^-borderWidth\s*-\s*0\.9$/.test(cleaned)) return -1.25 - 0.9;
+  if (/^-borderWidth$/.test(cleaned)) return -1.25;
   return null;
 }
 for (const m of smoothCalls) {
@@ -61,12 +65,12 @@ function bevelHeight(d, zR) {
 }
 
 const maxD = 30.0;
-const zR = 16.2;
-const edgeExpr = (inside) => 1.0 - smoothstep(0.0, Math.max(maxD * 0.42, 0.001), inside);
+const zR = 11.4;
+const edgeExpr = (inside) => 1.0 - smoothstep(0.0, Math.max(maxD * 0.28, 0.001), inside);
 const glowExpr = (inside) => 1.0 - smoothstep(0.0, 5.0, inside);
 
 assert(Math.abs(edgeExpr(0.0) - 1.0) < 1e-6, "edge at boundary inside=0 must be 1.0");
-assert(Math.abs(edgeExpr(maxD * 0.42) - 0.0) < 1e-6, "edge at maxD*0.42 must reach 0.0");
+assert(Math.abs(edgeExpr(maxD * 0.28) - 0.0) < 1e-6, "edge at maxD*0.28 must reach 0.0");
 assert(Math.abs(edgeExpr(maxD) - 0.0) < 1e-6, "edge at pill center must be 0.0");
 assert(Math.abs(glowExpr(0.0) - 1.0) < 1e-6, "innerGlow at boundary inside=0 must be 1.0");
 assert(Math.abs(glowExpr(5.0) - 0.0) < 1e-6, "innerGlow at inside=5.0 must be 0.0");

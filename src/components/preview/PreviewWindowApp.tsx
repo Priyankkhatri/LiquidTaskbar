@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import { PreviewSessionPayload } from "../../types";
 import { WindowPreviewPanel } from "./WindowPreviewPanel";
@@ -28,6 +29,7 @@ export function PreviewWindowApp() {
   };
 
   useEffect(() => {
+    let active = true;
     const unlistenPromise = listen<PreviewSessionPayload>("preview-render", (ev) => {
       if (ev.payload) {
         if (!ev.payload.open) {
@@ -36,7 +38,14 @@ export function PreviewWindowApp() {
         setSession(ev.payload);
       }
     });
+    invoke<PreviewSessionPayload | null>("get_latest_preview_session")
+      .then((cached) => {
+        if (!active || !cached || !cached.open) return;
+        setSession((prev) => (prev.requestId >= cached.requestId ? prev : cached));
+      })
+      .catch(() => {});
     return () => {
+      active = false;
       unlistenPromise.then((u) => u()).catch(() => {});
     };
   }, []);

@@ -166,7 +166,7 @@ export function usePreviewStateMachine({
         }
 
         setStatus("open");
-        await emitTo("preview", "preview-render", {
+        const payload = {
           open: true,
           requestId: seq,
           appTitle: anchor.item.title || anchor.item.processName,
@@ -177,7 +177,11 @@ export function usePreviewStateMachine({
           reducedMotion: optsRef.current.reducedMotion,
           isLightBackdrop: optsRef.current.isLightBackdrop,
           isTopEdge: optsRef.current.isTopEdge,
-        });
+        };
+        await Promise.all([
+          invoke("cache_preview_session", { payload }).catch(() => {}),
+          emitTo("preview", "preview-render", payload),
+        ]);
       } catch {
         if (seq === requestSeqRef.current) {
           dismissNow();

@@ -30,6 +30,17 @@ const HEADER_BYTES: usize = 24;
 const GDI_FALLBACK_INTERVAL_MS: u64 = 40; // ~25Hz sustained GDI fallback
 const POLL_INACTIVE_PARK_MS: u64 = 1200; // Park worker if no IPC poll for >1.2s
 
+/// Adaptive sleep (ms) for multi-target capture loop when 2+ monitors are active.
+pub fn compute_multi_target_sleep_ms(any_updated: bool, idle_cycles: u32) -> u64 {
+    if any_updated {
+        4
+    } else if idle_cycles <= 8 {
+        16
+    } else {
+        80
+    }
+}
+
 /// Bounded exponential backoff (ms) for DXGI OutputDuplication reacquisition.
 pub fn compute_dxgi_retry_backoff_ms(consecutive_failures: u32) -> u64 {
     match consecutive_failures {
@@ -836,6 +847,7 @@ fn worker_loop() {
     let mut dxgi_by_mon: HashMap<(i32, i32, i32, i32), DxgiCapturer> = HashMap::new();
     let mut gdi = GdiCachedCapturer::new();
     let mut rgba_scratch = Vec::<u8>::with_capacity(512 * 48 * 4);
+    let mut multi_idle_cycles: u32 = 0;
 
     loop {
         if win32_shell::is_shutdown_in_progress() {
@@ -940,6 +952,7 @@ fn worker_loop() {
 
         let multi_target = active_targets.len() > 1;
         let (dst_w, dst_h, phys_dock_h, is_top, exclude_cap) = win32_shell::get_backdrop_config();
+        let mut any_updated = false;
 
         for &raw in &active_targets {
             if win32_shell::is_shutdown_in_progress() {
@@ -964,7 +977,11 @@ fn worker_loop() {
 
             let dxgi = dxgi_by_mon.entry(mon_key).or_insert_with(DxgiCapturer::new);
             let wait_ms = if multi_target {
-                4
+                if multi_idle_cycles > 0 || !dxgi.has_initial_frame {
+                    0
+                } else {
+                    2
+                }
             } else if dxgi.has_initial_frame {
                 150
             } else {
@@ -1015,6 +1032,7 @@ fn worker_loop() {
             if new_hash == prev_hash && dims == prev_dims && roi == prev_roi {
                 continue;
             }
+            any_updated = true;
 
             if let Ok(mut map) = target_slots().lock() {
                 if let Some(slot) = map.get_mut(&raw) {
@@ -1036,7 +1054,17 @@ fn worker_loop() {
             }
         }
         if multi_target {
-            std::thread::sleep(Duration::from_millis(4));
+            if any_updated {
+                multi_idle_cycles = 0;
+            } else {
+                multi_idle_cycles = multi_idle_cycles.saturating_add(1);
+            }
+            std::thread::sleep(Duration::from_millis(compute_multi_target_sleep_ms(
+                any_updated,
+                multi_idle_cycles,
+            )));
+        } else {
+            multi_idle_cycles = 0;
         }
     }
 }
@@ -1169,5 +1197,8 @@ mod tests {
         assert_eq!(compute_dxgi_retry_backoff_ms(10), 4000);
         let gdi_hz = 1000.0 / (GDI_FALLBACK_INTERVAL_MS as f64);
         assert!((20.0..=30.0).contains(&gdi_hz), "unexpected GDI Hz: {gdi_hz}");
+        assert_eq!(compute_multi_target_sleep_ms(true, 50), 4);
+        assert_eq!(compute_multi_target_sleep_ms(false, 1), 16);
+        assert_eq!(compute_multi_target_sleep_ms(false, 9), 80);
     }
 }

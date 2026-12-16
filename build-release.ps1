@@ -7,7 +7,7 @@ npm run build
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Set-Location "D:\LiquidTaskbar\src-tauri"
-cargo build --release --bins
+cargo build --release --bins --features custom-protocol
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Set-Location "D:\LiquidTaskbar"

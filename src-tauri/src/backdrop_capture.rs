@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -97,9 +98,40 @@ pub fn request_dxgi_reset() {
     wake_worker();
 }
 
-fn latest_slot() -> &'static Mutex<Option<LatestBinaryFrame>> {
-    static SLOT: OnceLock<Mutex<Option<LatestBinaryFrame>>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
+struct TargetCaptureSlot {
+    last_poll_ms: u64,
+    last_hash: u64,
+    last_roi: (i32, i32, i32, i32, bool),
+    last_dims: (u32, u32),
+    next_seq: u64,
+    latest: Option<LatestBinaryFrame>,
+}
+
+impl TargetCaptureSlot {
+    fn new(now_ms: u64) -> Self {
+        Self {
+            last_poll_ms: now_ms,
+            last_hash: 0,
+            last_roi: (0, 0, 0, 0, true),
+            last_dims: (0, 0),
+            next_seq: 1,
+            latest: None,
+        }
+    }
+}
+
+fn target_slots() -> &'static Mutex<HashMap<isize, TargetCaptureSlot>> {
+    static SLOTS: OnceLock<Mutex<HashMap<isize, TargetCaptureSlot>>> = OnceLock::new();
+    SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn unregister_target(hwnd: HWND) {
+    let raw = hwnd.0 as isize;
+    if raw != 0 {
+        if let Ok(mut map) = target_slots().lock() {
+            map.remove(&raw);
+        }
+    }
 }
 
 fn wake_pair() -> &'static (Mutex<bool>, Condvar) {
@@ -744,9 +776,18 @@ pub fn wake_worker() {
 }
 
 pub fn ensure_worker_started(hwnd: HWND) {
-    TARGET_HWND_RAW.store(hwnd.0 as isize, Ordering::SeqCst);
-    LAST_POLL_EPOCH_MS.store(now_epoch_ms(), Ordering::SeqCst);
+    let raw = hwnd.0 as isize;
+    let now_ms = now_epoch_ms();
+    TARGET_HWND_RAW.store(raw, Ordering::SeqCst);
+    LAST_POLL_EPOCH_MS.store(now_ms, Ordering::SeqCst);
     ACTIVE_REQUESTED.store(true, Ordering::SeqCst);
+
+    if raw != 0 {
+        if let Ok(mut map) = target_slots().lock() {
+            let entry = map.entry(raw).or_insert_with(|| TargetCaptureSlot::new(now_ms));
+            entry.last_poll_ms = now_ms;
+        }
+    }
 
     if WORKER_STARTED.swap(true, Ordering::SeqCst) {
         if WORKER_PARKED.load(Ordering::SeqCst) {
@@ -792,13 +833,9 @@ pub fn stop_worker() {
 }
 
 fn worker_loop() {
-    let mut dxgi = DxgiCapturer::new();
+    let mut dxgi_by_mon: HashMap<(i32, i32, i32, i32), DxgiCapturer> = HashMap::new();
     let mut gdi = GdiCachedCapturer::new();
     let mut rgba_scratch = Vec::<u8>::with_capacity(512 * 48 * 4);
-    let mut next_seq: u64 = 1;
-    let mut last_hash: u64 = 0;
-    let mut last_roi: (i32, i32, i32, i32, bool) = (0, 0, 0, 0, true);
-    let mut last_dims: (u32, u32) = (0, 0);
 
     loop {
         if win32_shell::is_shutdown_in_progress() {
@@ -806,7 +843,9 @@ fn worker_loop() {
         }
 
         if POWER_SUSPENDED.load(Ordering::SeqCst) {
-            dxgi.reset_duplication();
+            for dxgi in dxgi_by_mon.values_mut() {
+                dxgi.reset_duplication();
+            }
             WORKER_PARKED.store(true, Ordering::SeqCst);
             let (lock, cvar) = wake_pair();
             if let Ok(mut woken) = lock.lock() {
@@ -820,17 +859,43 @@ fn worker_loop() {
         }
 
         if DXGI_RESET_REQUESTED.swap(false, Ordering::SeqCst) {
-            dxgi.reset_duplication();
-            dxgi.consecutive_failures = 0;
-            dxgi.last_retry_at = None;
+            for dxgi in dxgi_by_mon.values_mut() {
+                dxgi.reset_duplication();
+                dxgi.consecutive_failures = 0;
+                dxgi.last_retry_at = None;
+            }
         }
 
-        let hwnd_raw = TARGET_HWND_RAW.load(Ordering::SeqCst);
-        let hwnd = HWND(hwnd_raw as *mut c_void);
-        let age_ms = now_epoch_ms().saturating_sub(LAST_POLL_EPOCH_MS.load(Ordering::SeqCst));
-        let is_visible = !hwnd.0.is_null() && unsafe { IsWindowVisible(hwnd).as_bool() };
+        let now_ms = now_epoch_ms();
+        let active_targets: Vec<isize> = if ACTIVE_REQUESTED.load(Ordering::SeqCst) {
+            target_slots()
+                .lock()
+                .ok()
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(&raw, slot)| {
+                            if raw == 0 {
+                                return None;
+                            }
+                            let age_ms = now_ms.saturating_sub(slot.last_poll_ms);
+                            if age_ms > POLL_INACTIVE_PARK_MS {
+                                return None;
+                            }
+                            let h = HWND(raw as *mut c_void);
+                            if unsafe { IsWindowVisible(h).as_bool() } {
+                                Some(raw)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
-        if !ACTIVE_REQUESTED.load(Ordering::SeqCst) || !is_visible || age_ms > POLL_INACTIVE_PARK_MS {
+        if active_targets.is_empty() {
             WORKER_PARKED.store(true, Ordering::SeqCst);
             let (lock, cvar) = wake_pair();
             if let Ok(mut woken) = lock.lock() {
@@ -845,25 +910,27 @@ fn worker_loop() {
 
         #[cfg(debug_assertions)]
         if let Some((frozen, rgba)) = win32_shell::get_debug_frozen_frame_if_active() {
-            {
-                let h = fast_hash64(&rgba);
-                let roi = (-1, -1, frozen.width as i32, frozen.height as i32, true);
-                if h != last_hash || roi != last_roi || (frozen.width, frozen.height) != last_dims {
-                    let seq = next_seq;
-                    next_seq += 1;
-                    last_hash = h;
-                    last_roi = roi;
-                    last_dims = (frozen.width, frozen.height);
-                    let mut packet = vec![0u8; HEADER_BYTES + rgba.len()];
-                    write_header(&mut packet, seq, frozen.width, frozen.height, frozen.avg_luma, frozen.capture_us as u32);
-                    packet[HEADER_BYTES..].copy_from_slice(&rgba);
-                    if let Ok(mut slot) = latest_slot().lock() {
-                        *slot = Some(LatestBinaryFrame {
-                            seq,
-                            avg_luma: frozen.avg_luma,
-                            capture_us: frozen.capture_us as u32,
-                            packet,
-                        });
+            if let Ok(mut map) = target_slots().lock() {
+                for &raw in &active_targets {
+                    if let Some(slot) = map.get_mut(&raw) {
+                        let h = fast_hash64(&rgba);
+                        let roi = (-1, -1, frozen.width as i32, frozen.height as i32, true);
+                        if h != slot.last_hash || roi != slot.last_roi || (frozen.width, frozen.height) != slot.last_dims {
+                            let seq = slot.next_seq;
+                            slot.next_seq += 1;
+                            slot.last_hash = h;
+                            slot.last_roi = roi;
+                            slot.last_dims = (frozen.width, frozen.height);
+                            let mut packet = vec![0u8; HEADER_BYTES + rgba.len()];
+                            write_header(&mut packet, seq, frozen.width, frozen.height, frozen.avg_luma, frozen.capture_us as u32);
+                            packet[HEADER_BYTES..].copy_from_slice(&rgba);
+                            slot.latest = Some(LatestBinaryFrame {
+                                seq,
+                                avg_luma: frozen.avg_luma,
+                                capture_us: frozen.capture_us as u32,
+                                packet,
+                            });
+                        }
                     }
                 }
             }
@@ -871,87 +938,105 @@ fn worker_loop() {
             continue;
         }
 
-        let mut wr = RECT::default();
-        if unsafe { GetWindowRect(hwnd, &mut wr) }.is_err() || wr.right <= wr.left || wr.bottom <= wr.top
-        {
-            std::thread::sleep(Duration::from_millis(16));
-            continue;
-        }
-
+        let multi_target = active_targets.len() > 1;
         let (dst_w, dst_h, phys_dock_h, is_top, exclude_cap) = win32_shell::get_backdrop_config();
-        let mon = win32_shell::get_primary_monitor_rect(hwnd);
-        let (sx, sy, sw, sh) =
-            win32_shell::compute_backdrop_capture_rect(wr, mon, phys_dock_h, is_top, exclude_cap);
-        let roi = (sx, sy, sw, sh, exclude_cap);
 
-        // AcquireNextFrame blocks in kernel and wakes immediately on DWM frame present.
-        // Once an initial frame is cached, a 150ms timeout avoids 62Hz idle wakeups with 0ms drag latency.
-        let wait_ms = if dxgi.has_initial_frame { 150 } else { 16 };
-        let dxgi_res = dxgi.acquire_and_read(
-            mon,
-            sx,
-            sy,
-            sw,
-            sh,
-            dst_w,
-            dst_h,
-            wait_ms,
-            &mut rgba_scratch,
-        );
-
-        let (avg_luma, capture_us) = match dxgi_res {
-            DxgiAcquireOutcome::Updated(luma, work_us) => (luma, work_us),
-            DxgiAcquireOutcome::Unchanged => {
-                if roi == last_roi && last_hash != 0 {
-                    // Nothing moved behind the dock and ROI didn't move: yield until next DWM event.
-                    continue;
-                }
-                let t_gdi = Instant::now();
-                let Some(luma) = gdi.capture_into(sx, sy, sw, sh, dst_w, dst_h, &mut rgba_scratch) else {
-                    continue;
-                };
-                (luma, t_gdi.elapsed().as_micros() as u32)
+        for &raw in &active_targets {
+            if win32_shell::is_shutdown_in_progress() {
+                break;
             }
-            DxgiAcquireOutcome::Unavailable => {
-                let t_gdi = Instant::now();
-                let res = gdi.capture_into(sx, sy, sw, sh, dst_w, dst_h, &mut rgba_scratch);
-                let work_us = t_gdi.elapsed().as_micros() as u32;
-                let elapsed = t_gdi.elapsed();
-                let target_interval = Duration::from_millis(GDI_FALLBACK_INTERVAL_MS);
-                if elapsed < target_interval {
-                    std::thread::sleep(target_interval - elapsed);
-                }
-                let Some(luma) = res else {
-                    continue;
-                };
-                (luma, work_us)
+            let hwnd = HWND(raw as *mut c_void);
+            let mut wr = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut wr) }.is_err() || wr.right <= wr.left || wr.bottom <= wr.top {
+                continue;
             }
-        };
+            let mon = win32_shell::get_monitor_rect_for_hwnd(hwnd);
+            let mon_key = (mon.left, mon.top, mon.right, mon.bottom);
+            let (sx, sy, sw, sh) =
+                win32_shell::compute_backdrop_capture_rect(wr, mon, phys_dock_h, is_top, exclude_cap);
+            let roi = (sx, sy, sw, sh, exclude_cap);
 
-        let new_hash = fast_hash64(&rgba_scratch);
-        let dims = (dst_w as u32, dst_h as u32);
+            let (prev_hash, prev_roi, prev_dims) = target_slots()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&raw).map(|s| (s.last_hash, s.last_roi, s.last_dims)))
+                .unwrap_or((0, (0, 0, 0, 0, true), (0, 0)));
 
-        if new_hash == last_hash && dims == last_dims && roi == last_roi {
-            continue;
+            let dxgi = dxgi_by_mon.entry(mon_key).or_insert_with(DxgiCapturer::new);
+            let wait_ms = if multi_target {
+                4
+            } else if dxgi.has_initial_frame {
+                150
+            } else {
+                16
+            };
+            let dxgi_res = dxgi.acquire_and_read(
+                mon,
+                sx,
+                sy,
+                sw,
+                sh,
+                dst_w,
+                dst_h,
+                wait_ms,
+                &mut rgba_scratch,
+            );
+
+            let (avg_luma, capture_us) = match dxgi_res {
+                DxgiAcquireOutcome::Updated(luma, work_us) => (luma, work_us),
+                DxgiAcquireOutcome::Unchanged => {
+                    if roi == prev_roi && prev_hash != 0 {
+                        continue;
+                    }
+                    let t_gdi = Instant::now();
+                    let Some(luma) = gdi.capture_into(sx, sy, sw, sh, dst_w, dst_h, &mut rgba_scratch) else {
+                        continue;
+                    };
+                    (luma, t_gdi.elapsed().as_micros() as u32)
+                }
+                DxgiAcquireOutcome::Unavailable => {
+                    let t_gdi = Instant::now();
+                    let res = gdi.capture_into(sx, sy, sw, sh, dst_w, dst_h, &mut rgba_scratch);
+                    let work_us = t_gdi.elapsed().as_micros() as u32;
+                    let elapsed = t_gdi.elapsed();
+                    let target_interval = Duration::from_millis(GDI_FALLBACK_INTERVAL_MS);
+                    if elapsed < target_interval && !multi_target {
+                        std::thread::sleep(target_interval - elapsed);
+                    }
+                    let Some(luma) = res else {
+                        continue;
+                    };
+                    (luma, work_us)
+                }
+            };
+
+            let new_hash = fast_hash64(&rgba_scratch);
+            let dims = (dst_w as u32, dst_h as u32);
+            if new_hash == prev_hash && dims == prev_dims && roi == prev_roi {
+                continue;
+            }
+
+            if let Ok(mut map) = target_slots().lock() {
+                if let Some(slot) = map.get_mut(&raw) {
+                    let seq = slot.next_seq;
+                    slot.next_seq += 1;
+                    slot.last_hash = new_hash;
+                    slot.last_dims = dims;
+                    slot.last_roi = roi;
+                    let mut packet = vec![0u8; HEADER_BYTES + rgba_scratch.len()];
+                    write_header(&mut packet, seq, dims.0, dims.1, avg_luma, capture_us);
+                    packet[HEADER_BYTES..].copy_from_slice(&rgba_scratch);
+                    slot.latest = Some(LatestBinaryFrame {
+                        seq,
+                        avg_luma,
+                        capture_us,
+                        packet,
+                    });
+                }
+            }
         }
-
-        let seq = next_seq;
-        next_seq += 1;
-        last_hash = new_hash;
-        last_dims = dims;
-        last_roi = roi;
-
-        let mut packet = vec![0u8; HEADER_BYTES + rgba_scratch.len()];
-        write_header(&mut packet, seq, dims.0, dims.1, avg_luma, capture_us);
-        packet[HEADER_BYTES..].copy_from_slice(&rgba_scratch);
-
-        if let Ok(mut slot) = latest_slot().lock() {
-            *slot = Some(LatestBinaryFrame {
-                seq,
-                avg_luma,
-                capture_us,
-                packet,
-            });
+        if multi_target {
+            std::thread::sleep(Duration::from_millis(4));
         }
     }
 }
@@ -960,12 +1045,15 @@ fn worker_loop() {
 /// Returns `None` only before the very first frame is captured so the caller can run initial sync capture.
 pub fn try_get_cached_binary_packet(hwnd: HWND, last_seq: u64) -> Option<Vec<u8>> {
     ensure_worker_started(hwnd);
-    if let Ok(slot) = latest_slot().lock() {
-        if let Some(ref f) = *slot {
-            if f.seq == last_seq {
-                return Some(make_unchanged_packet(f.seq, f.avg_luma, f.capture_us));
+    let raw = hwnd.0 as isize;
+    if let Ok(map) = target_slots().lock() {
+        if let Some(slot) = map.get(&raw) {
+            if let Some(ref f) = slot.latest {
+                if f.seq == last_seq {
+                    return Some(make_unchanged_packet(f.seq, f.avg_luma, f.capture_us));
+                }
+                return Some(f.packet.clone());
             }
-            return Some(f.packet.clone());
         }
     }
     None
@@ -979,13 +1067,16 @@ pub fn get_backdrop_binary_packet(hwnd: HWND, last_seq: u64) -> Vec<u8> {
         return make_unchanged_packet(last_seq, 0.25, 0);
     }
     ensure_worker_started(hwnd);
+    let raw = hwnd.0 as isize;
 
-    if let Ok(slot) = latest_slot().lock() {
-        if let Some(ref f) = *slot {
-            if f.seq == last_seq {
-                return make_unchanged_packet(f.seq, f.avg_luma, f.capture_us);
+    if let Ok(map) = target_slots().lock() {
+        if let Some(slot) = map.get(&raw) {
+            if let Some(ref f) = slot.latest {
+                if f.seq == last_seq {
+                    return make_unchanged_packet(f.seq, f.avg_luma, f.capture_us);
+                }
+                return f.packet.clone();
             }
-            return f.packet.clone();
         }
     }
 
@@ -994,7 +1085,7 @@ pub fn get_backdrop_binary_packet(hwnd: HWND, last_seq: u64) -> Vec<u8> {
     let (dst_w, dst_h, phys_dock_h, is_top, exclude_cap) = win32_shell::get_backdrop_config();
     let mut wr = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok() && wr.right > wr.left && wr.bottom > wr.top {
-        let mon = win32_shell::get_primary_monitor_rect(hwnd);
+        let mon = win32_shell::get_monitor_rect_for_hwnd(hwnd);
         let (sx, sy, sw, sh) =
             win32_shell::compute_backdrop_capture_rect(wr, mon, phys_dock_h, is_top, exclude_cap);
         let t0 = Instant::now();
@@ -1006,14 +1097,16 @@ pub fn get_backdrop_binary_packet(hwnd: HWND, last_seq: u64) -> Vec<u8> {
             let mut packet = vec![0u8; HEADER_BYTES + rgba.len()];
             write_header(&mut packet, 1, dst_w as u32, dst_h as u32, avg_luma, cap_us);
             packet[HEADER_BYTES..].copy_from_slice(&rgba);
-            if let Ok(mut slot) = latest_slot().lock() {
-                if slot.is_none() {
-                    *slot = Some(LatestBinaryFrame {
-                        seq: 1,
-                        avg_luma,
-                        capture_us: cap_us,
-                        packet: packet.clone(),
-                    });
+            if let Ok(mut map) = target_slots().lock() {
+                if let Some(slot) = map.get_mut(&raw) {
+                    if slot.latest.is_none() {
+                        slot.latest = Some(LatestBinaryFrame {
+                            seq: 1,
+                            avg_luma,
+                            capture_us: cap_us,
+                            packet: packet.clone(),
+                        });
+                    }
                 }
             }
             return packet;

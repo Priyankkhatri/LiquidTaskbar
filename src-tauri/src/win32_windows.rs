@@ -1,29 +1,43 @@
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, MAX_PATH, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::core::{w, PWSTR};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW,
-    MonitorFromWindow, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-    MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW,
+    InvalidateRect, MonitorFromPoint, MonitorFromWindow, ReleaseDC, RoundRect, SelectObject,
+    SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CALCRECT,
+    DT_CENTER, DT_SINGLELINE, DT_VCENTER, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
+    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN,
 };
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, DrawIconEx, EnumChildWindows, EnumWindows, GetClassLongPtrW, GetClassNameW,
-    GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
-    SendMessageTimeoutW, SetForegroundWindow, ShowWindow, DI_NORMAL, GCLP_HICON, GWL_EXSTYLE,
-    GWL_STYLE, GW_OWNER, HICON, ICON_BIG, ICON_SMALL2, SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE,
-    WM_CLOSE, WM_GETICON, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DispatchMessageW, DrawIconEx,
+    EnumChildWindows, EnumWindows, GetClassLongPtrW, GetClassNameW, GetForegroundWindow,
+    GetMessageW, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    PostThreadMessageW, PostQuitMessage, RegisterClassW, SendMessageTimeoutW, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, UnhookWindowsHookEx, CS_HREDRAW, CS_VREDRAW, DI_NORMAL, GCLP_HICON,
+    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL2, MSG,
+    MSLLHOOKSTRUCT, SMTO_ABORTIFHUNG, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_MINIMIZE, SW_RESTORE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WH_MOUSE_LL, WM_CLOSE, WM_DESTROY, WM_GETICON, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_USER, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 #[derive(Serialize, Clone)]
@@ -38,11 +52,100 @@ pub struct OpenWindowInfo {
     pub icon_data_url: Option<String>,
 }
 
-static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
-static WINDOW_ORDER: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewWindowInfo {
+    pub id: String,
+    pub hwnd: isize,
+    pub effective_hwnd: isize,
+    pub title: String,
+    pub process_name: String,
+    pub exe_path: String,
+    pub is_active: bool,
+    pub is_minimized: bool,
+    pub monitor_left: i32,
+    pub monitor_top: i32,
+    pub monitor_right: i32,
+    pub monitor_bottom: i32,
+    pub source_width: i32,
+    pub source_height: i32,
+    pub icon_data_url: Option<String>,
+}
 
-fn icon_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
+const MAX_ICON_CACHE_ENTRIES: usize = 256;
+
+static ICON_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static WINDOW_ORDER: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
+static OUTSIDE_CLICK_SEQ: AtomicU64 = AtomicU64::new(0);
+static PREV_FG_HWND: AtomicIsize = AtomicIsize::new(0);
+static DOCK_HWND_FOR_HOOK: AtomicIsize = AtomicIsize::new(0);
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
+static HOOK_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static DOCK_HOOK_VISIBLE: AtomicBool = AtomicBool::new(false);
+static DOCK_HOOK_LEFT: AtomicI32 = AtomicI32::new(0);
+static DOCK_HOOK_TOP: AtomicI32 = AtomicI32::new(0);
+static DOCK_HOOK_RIGHT: AtomicI32 = AtomicI32::new(0);
+static DOCK_HOOK_BOTTOM: AtomicI32 = AtomicI32::new(0);
+static PREVIEW_HWND_FOR_HOOK: AtomicIsize = AtomicIsize::new(0);
+static PREVIEW_HOOK_VISIBLE: AtomicBool = AtomicBool::new(false);
+static PREVIEW_HOOK_LEFT: AtomicI32 = AtomicI32::new(0);
+static PREVIEW_HOOK_TOP: AtomicI32 = AtomicI32::new(0);
+static PREVIEW_HOOK_RIGHT: AtomicI32 = AtomicI32::new(0);
+static PREVIEW_HOOK_BOTTOM: AtomicI32 = AtomicI32::new(0);
+
+#[derive(Clone, Default)]
+struct TooltipPayload {
+    text: String,
+    anchor_x: i32,
+    dock_top: i32,
+    dock_bottom: i32,
+    is_light: bool,
+}
+
+static TOOLTIP_HWND: AtomicIsize = AtomicIsize::new(0);
+static TOOLTIP_STARTED: AtomicBool = AtomicBool::new(false);
+static TOOLTIP_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static TOOLTIP_DATA: OnceLock<Mutex<TooltipPayload>> = OnceLock::new();
+
+const WM_APP_SHOW_TOOLTIP: u32 = WM_USER + 41;
+const WM_APP_HIDE_TOOLTIP: u32 = WM_USER + 42;
+const WM_APP_SYNC_TOOLTIP_AFFINITY: u32 = WM_USER + 43;
+
+fn tooltip_data() -> &'static Mutex<TooltipPayload> {
+    TOOLTIP_DATA.get_or_init(|| Mutex::new(TooltipPayload::default()))
+}
+
+fn icon_cache() -> &'static Mutex<HashMap<String, String>> {
     ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_icon_url(cache_key: &str, url: Option<&str>) {
+    let Some(val) = url else {
+        // Never cache transient None failures; next poll retries cleanly.
+        return;
+    };
+    if let Ok(mut guard) = icon_cache().lock() {
+        if guard.len() >= MAX_ICON_CACHE_ENTRIES && !guard.contains_key(cache_key) {
+            if let Some(old_key) = guard.keys().next().cloned() {
+                guard.remove(&old_key);
+            }
+        }
+        guard.insert(cache_key.to_string(), val.to_string());
+    }
+}
+
+fn prune_closed_hwnd_icons(active_hwnds: &[isize]) {
+    if let Ok(mut guard) = icon_cache().lock() {
+        guard.retain(|k, _| {
+            if let Some(raw) = k.strip_prefix("hwnd:") {
+                if let Ok(h) = raw.parse::<isize>() {
+                    return active_hwnds.contains(&h);
+                }
+            }
+            true
+        });
+    }
 }
 
 fn window_order() -> &'static Mutex<Vec<isize>> {
@@ -89,14 +192,24 @@ fn encode_rgba_png_bytes(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
         raw.extend_from_slice(&rgba[row_start..row_start + width as usize * 4]);
     }
 
-    let mut zlib = Vec::with_capacity(raw.len() + 16);
+    let mut zlib = Vec::with_capacity(raw.len() + 32);
     zlib.push(0x78);
     zlib.push(0x01);
-    let len = raw.len() as u16;
-    zlib.push(0x01);
-    zlib.extend_from_slice(&len.to_le_bytes());
-    zlib.extend_from_slice(&(!len).to_le_bytes());
-    zlib.extend_from_slice(&raw);
+    if raw.is_empty() {
+        zlib.push(0x01);
+        zlib.extend_from_slice(&0u16.to_le_bytes());
+        zlib.extend_from_slice(&(!0u16).to_le_bytes());
+    } else {
+        let chunks: Vec<&[u8]> = raw.chunks(65535).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let is_final = idx + 1 == chunks.len();
+            let clen = chunk.len() as u16;
+            zlib.push(if is_final { 0x01 } else { 0x00 });
+            zlib.extend_from_slice(&clen.to_le_bytes());
+            zlib.extend_from_slice(&(!clen).to_le_bytes());
+            zlib.extend_from_slice(chunk);
+        }
+    }
     zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
 
     let mut png = Vec::with_capacity(zlib.len() + 64);
@@ -222,7 +335,7 @@ unsafe fn get_process_path_and_name(hwnd: HWND) -> (String, String) {
 unsafe fn extract_icon_for_window(hwnd: HWND, exe_path: &str, cache_key: &str) -> Option<String> {
     if let Ok(guard) = icon_cache().lock() {
         if let Some(cached) = guard.get(cache_key) {
-            return cached.clone();
+            return Some(cached.clone());
         }
     }
 
@@ -270,21 +383,68 @@ unsafe fn extract_icon_for_window(hwnd: HWND, exe_path: &str, cache_key: &str) -
         }
     }
 
-    if let Ok(mut guard) = icon_cache().lock() {
-        guard.insert(cache_key.to_string(), result_url.clone());
-    }
+    cache_icon_url(cache_key, result_url.as_deref());
     result_url
+}
+
+struct CollectedWindow {
+    info: OpenWindowInfo,
+    effective_hwnd: isize,
+    is_minimized: bool,
+    monitor_rect: RECT,
+    source_width: i32,
+    source_height: i32,
 }
 
 struct EnumCtx {
     fg_hwnd: HWND,
     self_hwnd: HWND,
-    items: Vec<OpenWindowInfo>,
+    self_pid: u32,
+    seen: HashSet<isize>,
+    items: Vec<CollectedWindow>,
+}
+
+pub fn window_belongs_to_app(
+    item_exe: &str,
+    item_proc: &str,
+    item_hwnd: isize,
+    win_exe: &str,
+    win_proc: &str,
+    win_hwnd: isize,
+) -> bool {
+    if item_hwnd != 0 && item_hwnd == win_hwnd {
+        return true;
+    }
+    let ie = item_exe.trim();
+    let we = win_exe.trim();
+    if !ie.is_empty() && !we.is_empty() {
+        return ie.eq_ignore_ascii_case(we);
+    }
+    let ip = item_proc.trim();
+    let wp = win_proc.trim();
+    if !ip.is_empty() && !wp.is_empty() && !ip.eq_ignore_ascii_case("app.exe") && !wp.eq_ignore_ascii_case("app.exe") {
+        return ip.eq_ignore_ascii_case(wp);
+    }
+    false
+}
+
+pub fn is_excluded_executable_or_pid(win_pid: u32, self_pid: u32, proc_name: &str) -> bool {
+    if self_pid != 0 && win_pid == self_pid {
+        return true;
+    }
+    proc_name.eq_ignore_ascii_case("taskbar-watchdog.exe")
+        || proc_name.eq_ignore_ascii_case("liquid-taskbar.exe")
 }
 
 unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let ctx = &mut *(lparam.0 as *mut EnumCtx);
-    if hwnd == ctx.self_hwnd || !IsWindowVisible(hwnd).as_bool() {
+    let hwnd_raw = hwnd.0 as isize;
+    if hwnd == ctx.self_hwnd || ctx.seen.contains(&hwnd_raw) || !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let mut win_pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+    if ctx.self_pid != 0 && win_pid == ctx.self_pid {
         return BOOL(1);
     }
 
@@ -364,38 +524,71 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     }
 
     let (exe_path, process_name) = get_process_path_and_name(effective_hwnd);
+    if is_excluded_executable_or_pid(win_pid, ctx.self_pid, &process_name) {
+        return BOOL(1);
+    }
+    ctx.seen.insert(hwnd_raw);
+
     let cache_key = if !exe_path.is_empty() {
         exe_path.clone()
     } else {
-        format!("hwnd:{}", hwnd.0 as isize)
+        format!("hwnd:{}", hwnd_raw)
     };
     let icon_data_url = extract_icon_for_window(hwnd, &exe_path, &cache_key);
+    let is_minimized = IsIconic(hwnd).as_bool();
 
-    ctx.items.push(OpenWindowInfo {
-        id: format!("{}", hwnd.0 as isize),
-        hwnd: hwnd.0 as isize,
-        title,
-        process_name,
-        exe_path,
-        is_active: hwnd == ctx.fg_hwnd,
-        icon_data_url,
+    let mut wr = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut wr);
+    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mon_rc = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        mi.rcMonitor
+    } else {
+        RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
+    };
+
+    ctx.items.push(CollectedWindow {
+        info: OpenWindowInfo {
+            id: format!("{}", hwnd_raw),
+            hwnd: hwnd_raw,
+            title,
+            process_name,
+            exe_path,
+            is_active: is_window_active_match(hwnd_raw, effective_hwnd.0 as isize, ctx.fg_hwnd.0 as isize),
+            icon_data_url,
+        },
+        effective_hwnd: effective_hwnd.0 as isize,
+        is_minimized,
+        monitor_rect: mon_rc,
+        source_width: (wr.right - wr.left).max(1),
+        source_height: (wr.bottom - wr.top).max(1),
     });
 
     BOOL(1)
 }
 
-pub fn list_open_windows(self_hwnd: HWND) -> Vec<OpenWindowInfo> {
+pub fn is_window_active_match(frame_hwnd: isize, effective_hwnd: isize, fg_hwnd: isize) -> bool {
+    fg_hwnd != 0 && (frame_hwnd == fg_hwnd || effective_hwnd == fg_hwnd)
+}
+
+fn collect_ordered_windows(self_hwnd: HWND) -> Vec<CollectedWindow> {
     unsafe {
         let mut ctx = EnumCtx {
             fg_hwnd: GetForegroundWindow(),
             self_hwnd,
+            self_pid: GetCurrentProcessId(),
+            seen: HashSet::new(),
             items: Vec::new(),
         };
         let _ = EnumWindows(Some(enum_windows_cb), LPARAM(&mut ctx as *mut EnumCtx as isize));
 
         // Maintain stable taskbar order (prevent Z-order jumping when switching windows)
+        let current_hwnds: Vec<isize> = ctx.items.iter().map(|i| i.info.hwnd).collect();
+        prune_closed_hwnd_icons(&current_hwnds);
         if let Ok(mut order) = window_order().lock() {
-            let current_hwnds: Vec<isize> = ctx.items.iter().map(|i| i.hwnd).collect();
             order.retain(|h| current_hwnds.contains(h));
             for &h in &current_hwnds {
                 if !order.contains(&h) {
@@ -405,7 +598,7 @@ pub fn list_open_windows(self_hwnd: HWND) -> Vec<OpenWindowInfo> {
             ctx.items.sort_by_key(|item| {
                 order
                     .iter()
-                    .position(|&h| h == item.hwnd)
+                    .position(|&h| h == item.info.hwnd)
                     .unwrap_or(usize::MAX)
             });
         }
@@ -413,20 +606,73 @@ pub fn list_open_windows(self_hwnd: HWND) -> Vec<OpenWindowInfo> {
     }
 }
 
+pub fn list_open_windows(self_hwnd: HWND) -> Vec<OpenWindowInfo> {
+    collect_ordered_windows(self_hwnd)
+        .into_iter()
+        .map(|w| w.info)
+        .collect()
+}
+
+pub fn list_app_windows(
+    self_hwnd: HWND,
+    target_exe: &str,
+    target_proc: &str,
+    target_hwnd: isize,
+) -> Vec<PreviewWindowInfo> {
+    collect_ordered_windows(self_hwnd)
+        .into_iter()
+        .filter(|w| {
+            window_belongs_to_app(
+                target_exe,
+                target_proc,
+                target_hwnd,
+                &w.info.exe_path,
+                &w.info.process_name,
+                w.info.hwnd,
+            )
+        })
+        .map(|w| PreviewWindowInfo {
+            id: w.info.id,
+            hwnd: w.info.hwnd,
+            effective_hwnd: w.effective_hwnd,
+            title: w.info.title,
+            process_name: w.info.process_name,
+            exe_path: w.info.exe_path,
+            is_active: w.info.is_active,
+            is_minimized: w.is_minimized,
+            monitor_left: w.monitor_rect.left,
+            monitor_top: w.monitor_rect.top,
+            monitor_right: w.monitor_rect.right,
+            monitor_bottom: w.monitor_rect.bottom,
+            source_width: w.source_width,
+            source_height: w.source_height,
+            icon_data_url: w.info.icon_data_url,
+        })
+        .collect()
+}
+
 pub fn activate_or_minimize_window(hwnd_val: isize) {
     unsafe {
         let hwnd = HWND(hwnd_val as *mut c_void);
-        if hwnd.0.is_null() {
+        if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
             return;
         }
         let fg = GetForegroundWindow();
         if fg == hwnd && !IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
-        } else {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+            return;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        if !SetForegroundWindow(hwnd).as_bool() && !fg.0.is_null() {
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = GetWindowThreadProcessId(fg, None);
+            if fg_tid != 0 && fg_tid != cur_tid {
+                let _ = AttachThreadInput(cur_tid, fg_tid, true);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
             }
-            let _ = SetForegroundWindow(hwnd);
         }
     }
 }
@@ -458,22 +704,59 @@ pub fn toggle_start_menu() {
     }
 }
 
-pub fn close_window(hwnd_val: isize) {
+pub fn activate_preview_window(hwnd_val: isize) -> bool {
     unsafe {
         let hwnd = HWND(hwnd_val as *mut c_void);
-        if !hwnd.0.is_null() {
-            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let fg = GetForegroundWindow();
+        if fg == hwnd {
+            return true;
+        }
+        let mut ok = SetForegroundWindow(hwnd).as_bool();
+        if !ok && !fg.0.is_null() {
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = GetWindowThreadProcessId(fg, None);
+            if fg_tid != 0 && fg_tid != cur_tid {
+                let _ = AttachThreadInput(cur_tid, fg_tid, true);
+                ok = SetForegroundWindow(hwnd).as_bool();
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+        }
+        let after_fg = GetForegroundWindow();
+        ok || after_fg == hwnd
+    }
+}
+
+pub fn close_window(hwnd_val: isize) {
+    let _ = close_window_checked(hwnd_val);
+}
+
+pub fn close_window_checked(hwnd_val: isize) -> bool {
+    unsafe {
+        let hwnd = HWND(hwnd_val as *mut c_void);
+        if !hwnd.0.is_null() && IsWindow(hwnd).as_bool() {
+            return PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok();
         }
     }
+    false
 }
 
 pub fn minimize_window(hwnd_val: isize) {
     unsafe {
         let hwnd = HWND(hwnd_val as *mut c_void);
-        if !hwnd.0.is_null() {
+        if !hwnd.0.is_null() && IsWindow(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
         }
     }
+}
+
+pub fn is_rect_covering_monitor(wr: RECT, m: RECT) -> bool {
+    wr.left <= m.left && wr.top <= m.top && wr.right >= m.right && wr.bottom >= m.bottom
 }
 
 pub fn is_foreground_fullscreen(self_hwnd: HWND) -> bool {
@@ -497,21 +780,510 @@ pub fn is_foreground_fullscreen(self_hwnd: HWND) -> bool {
             return false;
         }
 
-        let mut wr = windows::Win32::Foundation::RECT::default();
+        let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
+        if !self_hwnd.0.is_null() {
+            let self_mon = MonitorFromWindow(self_hwnd, MONITOR_DEFAULTTOPRIMARY);
+            if fg_mon != self_mon {
+                return false;
+            }
+        }
+
+        let mut wr = RECT::default();
         if GetWindowRect(fg, &mut wr).is_err() {
             return false;
         }
-        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+        if !GetMonitorInfoW(fg_mon, &mut mi).as_bool() {
             return false;
         }
-        let m = mi.rcMonitor;
-        wr.left <= m.left && wr.top <= m.top && wr.right >= m.right && wr.bottom >= m.bottom
+        is_rect_covering_monitor(wr, mi.rcMonitor)
     }
+}
+
+pub fn is_point_outside_rect(pt: POINT, rect: RECT) -> bool {
+    pt.x < rect.left || pt.x >= rect.right || pt.y < rect.top || pt.y >= rect.bottom
+}
+
+/// Refreshes lock-free dock visibility and bounds read by the WH_MOUSE_LL callback so the
+/// low-level OS mouse hook performs ZERO Win32 syscalls (`GetWindowRect`/`IsWindowVisible`).
+pub fn sync_outside_click_hook_bounds(self_hwnd: HWND) {
+    if self_hwnd.0.is_null() {
+        DOCK_HOOK_VISIBLE.store(false, Ordering::Release);
+        return;
+    }
+    DOCK_HWND_FOR_HOOK.store(self_hwnd.0 as isize, Ordering::Relaxed);
+    unsafe {
+        let vis = IsWindowVisible(self_hwnd).as_bool();
+        if vis {
+            let mut wr = RECT::default();
+            if GetWindowRect(self_hwnd, &mut wr).is_ok() {
+                DOCK_HOOK_LEFT.store(wr.left, Ordering::Relaxed);
+                DOCK_HOOK_TOP.store(wr.top, Ordering::Relaxed);
+                DOCK_HOOK_RIGHT.store(wr.right, Ordering::Relaxed);
+                DOCK_HOOK_BOTTOM.store(wr.bottom, Ordering::Relaxed);
+                DOCK_HOOK_VISIBLE.store(true, Ordering::Release);
+                return;
+            }
+        }
+        DOCK_HOOK_VISIBLE.store(false, Ordering::Release);
+    }
+}
+
+pub fn sync_preview_outside_click_bounds(preview_hwnd: HWND) {
+    if preview_hwnd.0.is_null() {
+        PREVIEW_HOOK_VISIBLE.store(false, Ordering::Release);
+        return;
+    }
+    PREVIEW_HWND_FOR_HOOK.store(preview_hwnd.0 as isize, Ordering::Relaxed);
+    unsafe {
+        if IsWindowVisible(preview_hwnd).as_bool() {
+            let mut wr = RECT::default();
+            if GetWindowRect(preview_hwnd, &mut wr).is_ok() {
+                PREVIEW_HOOK_LEFT.store(wr.left, Ordering::Relaxed);
+                PREVIEW_HOOK_TOP.store(wr.top, Ordering::Relaxed);
+                PREVIEW_HOOK_RIGHT.store(wr.right, Ordering::Relaxed);
+                PREVIEW_HOOK_BOTTOM.store(wr.bottom, Ordering::Relaxed);
+                PREVIEW_HOOK_VISIBLE.store(true, Ordering::Release);
+                return;
+            }
+        }
+        PREVIEW_HOOK_VISIBLE.store(false, Ordering::Release);
+    }
+}
+
+unsafe extern "system" fn outside_mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && !crate::win32_shell::is_shutdown_in_progress() {
+        let msg = wparam.0 as u32;
+        if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
+            if DOCK_HOOK_VISIBLE.load(Ordering::Acquire) && lparam.0 != 0 {
+                let wr = RECT {
+                    left: DOCK_HOOK_LEFT.load(Ordering::Relaxed),
+                    top: DOCK_HOOK_TOP.load(Ordering::Relaxed),
+                    right: DOCK_HOOK_RIGHT.load(Ordering::Relaxed),
+                    bottom: DOCK_HOOK_BOTTOM.load(Ordering::Relaxed),
+                };
+                if wr.right > wr.left && wr.bottom > wr.top {
+                    let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                    let outside_dock = is_point_outside_rect(info.pt, wr);
+                    let inside_preview = if PREVIEW_HOOK_VISIBLE.load(Ordering::Acquire) {
+                        let pwr = RECT {
+                            left: PREVIEW_HOOK_LEFT.load(Ordering::Relaxed),
+                            top: PREVIEW_HOOK_TOP.load(Ordering::Relaxed),
+                            right: PREVIEW_HOOK_RIGHT.load(Ordering::Relaxed),
+                            bottom: PREVIEW_HOOK_BOTTOM.load(Ordering::Relaxed),
+                        };
+                        pwr.right > pwr.left && pwr.bottom > pwr.top && !is_point_outside_rect(info.pt, pwr)
+                    } else {
+                        false
+                    };
+                    if outside_dock && !inside_preview {
+                        OUTSIDE_CLICK_SEQ.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+pub fn start_outside_click_hook(self_hwnd: HWND) {
+    if self_hwnd.0.is_null() {
+        return;
+    }
+    HOOK_STOP_REQUESTED.store(false, Ordering::SeqCst);
+    sync_outside_click_hook_bounds(self_hwnd);
+    if HOOK_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || unsafe {
+        if HOOK_STOP_REQUESTED.load(Ordering::SeqCst) || crate::win32_shell::is_shutdown_in_progress() {
+            HOOK_STARTED.store(false, Ordering::SeqCst);
+            return;
+        }
+        HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
+        let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(outside_mouse_ll_proc), None, 0) else {
+            eprintln!("[LiquidTaskbar] WH_MOUSE_LL installation failed");
+            HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+            HOOK_STARTED.store(false, Ordering::SeqCst);
+            return;
+        };
+        if HOOK_STOP_REQUESTED.load(Ordering::SeqCst) || crate::win32_shell::is_shutdown_in_progress() {
+            let _ = UnhookWindowsHookEx(hook);
+            HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+            HOOK_STARTED.store(false, Ordering::SeqCst);
+            return;
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).into() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = UnhookWindowsHookEx(hook);
+        HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+        HOOK_STARTED.store(false, Ordering::SeqCst);
+    });
+}
+
+pub fn stop_outside_click_hook() {
+    HOOK_STOP_REQUESTED.store(true, Ordering::SeqCst);
+    DOCK_HOOK_VISIBLE.store(false, Ordering::Release);
+    DOCK_HWND_FOR_HOOK.store(0, Ordering::SeqCst);
+    let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+    let tip_hwnd = TOOLTIP_HWND.load(Ordering::SeqCst);
+    if tip_hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(tip_hwnd as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+    let tip_tid = TOOLTIP_THREAD_ID.load(Ordering::SeqCst);
+    if tip_tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tip_tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Computes non-overlapping, monitor-clamped native tooltip bounds outside the dock pill.
+/// - Bottom dock: places tooltip `8px` above `dock_top`.
+/// - Top dock (`dock_top <= mon.top + 80` or insufficient space above): places `8px` below `dock_bottom`.
+pub fn compute_tooltip_rect(
+    anchor_x: i32,
+    dock_top: i32,
+    dock_bottom: i32,
+    tip_w: i32,
+    tip_h: i32,
+    mon: RECT,
+) -> RECT {
+    let w = tip_w.max(40).min((mon.right - mon.left - 16).max(40));
+    let h = tip_h.max(22);
+    let gap = 8;
+    let margin = 8;
+
+    let min_x = mon.left + margin;
+    let max_x = (mon.right - w - margin).max(min_x);
+    let x = (anchor_x - w / 2).clamp(min_x, max_x);
+
+    let space_above = dock_top - mon.top;
+    let place_below = space_above < h + gap + margin;
+    let y = if place_below {
+        (dock_bottom + gap).min(mon.bottom - h - margin).max(mon.top + margin)
+    } else {
+        (dock_top - h - gap).max(mon.top + margin)
+    };
+
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+pub fn scale_tooltip_metrics(scale: f64, text_w: i32, text_h: i32) -> (i32, i32, i32) {
+    let s = scale.clamp(1.0, 3.0);
+    let font_px = -((14.0 * s).round() as i32);
+    let pad_w = (20.0 * s).round() as i32;
+    let pad_h = (10.0 * s).round() as i32;
+    let max_w = (460.0 * s).round() as i32;
+    let max_h = (44.0 * s).round() as i32;
+    let min_w = (48.0 * s).round() as i32;
+    let min_h = (24.0 * s).round() as i32;
+    let w = (text_w + pad_w).clamp(min_w, max_w);
+    let h = (text_h + pad_h).clamp(min_h, max_h);
+    (font_px, w, h)
+}
+
+unsafe fn get_tooltip_dpi_scale(hwnd: HWND) -> f64 {
+    let dpi = GetDpiForWindow(hwnd);
+    if dpi > 0 {
+        dpi as f64 / 96.0
+    } else {
+        1.0
+    }
+}
+
+unsafe extern "system" fn tooltip_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_APP_SHOW_TOOLTIP => {
+            let payload = tooltip_data().lock().ok().map(|g| g.clone()).unwrap_or_default();
+            if payload.text.is_empty() || crate::win32_shell::is_shutdown_in_progress() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                return LRESULT(0);
+            }
+
+            let scale = get_tooltip_dpi_scale(hwnd);
+            let font_px = -((14.0 * scale).round() as i32);
+            let mut wide: Vec<u16> = payload.text.encode_utf16().collect();
+            let hdc = GetDC(hwnd);
+            let hfont = CreateFontW(
+                font_px, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"),
+            );
+            let old_font = SelectObject(hdc, hfont);
+            let mut text_rc = RECT {
+                left: 0,
+                top: 0,
+                right: (440.0 * scale).round() as i32,
+                bottom: (32.0 * scale).round() as i32,
+            };
+            if !wide.is_empty() {
+                let _ = DrawTextW(hdc, &mut wide, &mut text_rc, DT_CALCRECT | DT_SINGLELINE);
+            }
+            SelectObject(hdc, old_font);
+            let _ = DeleteObject(hfont);
+            ReleaseDC(hwnd, hdc);
+
+            let (_, tip_w, tip_h) = scale_tooltip_metrics(
+                scale,
+                text_rc.right - text_rc.left,
+                text_rc.bottom - text_rc.top,
+            );
+            let pt = POINT { x: payload.anchor_x, y: (payload.dock_top + payload.dock_bottom) / 2 };
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let mon = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                mi.rcMonitor
+            } else {
+                RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
+            };
+            let rc = compute_tooltip_rect(
+                payload.anchor_x,
+                payload.dock_top,
+                payload.dock_bottom,
+                tip_w,
+                tip_h,
+                mon,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                rc.left,
+                rc.top,
+                rc.right - rc.left,
+                rc.bottom - rc.top,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = InvalidateRect(hwnd, None, true);
+            LRESULT(0)
+        }
+        WM_APP_HIDE_TOOLTIP => {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        WM_APP_SYNC_TOOLTIP_AFFINITY => {
+            let excl = crate::win32_shell::is_capture_excluded();
+            let _ = SetWindowDisplayAffinity(
+                hwnd,
+                if excl { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE },
+            );
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let payload = tooltip_data().lock().ok().map(|g| g.clone()).unwrap_or_default();
+            let mut cr = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut cr);
+            let w = (cr.right - cr.left).max(1);
+            let h = (cr.bottom - cr.top).max(1);
+            let box_rc = RECT { left: 0, top: 0, right: w, bottom: h };
+
+            // 0x00BBGGRR
+            let bg_col = if payload.is_light { 0x00FAFAFC } else { 0x001E1916 };
+            let bd_col = if payload.is_light { 0x00D8D0C8 } else { 0x00524840 };
+            let fg_col = if payload.is_light { 0x00241A12 } else { 0x00FAF6F2 };
+
+            let scale = get_tooltip_dpi_scale(hwnd);
+            let rad = (8.0 * scale).round() as i32;
+            let font_px = -((14.0 * scale).round() as i32);
+            let pad_x = (8.0 * scale).round() as i32;
+            let pad_y = (2.0 * scale).round() as i32;
+
+            let bg_brush = CreateSolidBrush(COLORREF(bg_col));
+            let bd_pen = CreatePen(PS_SOLID, 1, COLORREF(bd_col));
+            let _ = FillRect(hdc, &box_rc, bg_brush);
+            let old_b = SelectObject(hdc, bg_brush);
+            let old_p = SelectObject(hdc, bd_pen);
+            let _ = RoundRect(hdc, 0, 0, w, h, rad, rad);
+            SelectObject(hdc, old_p);
+            SelectObject(hdc, old_b);
+            let _ = DeleteObject(bd_pen);
+            let _ = DeleteObject(bg_brush);
+
+            let hfont = CreateFontW(
+                font_px, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"),
+            );
+            let old_font = SelectObject(hdc, hfont);
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let _ = SetTextColor(hdc, COLORREF(fg_col));
+            let mut wide: Vec<u16> = payload.text.encode_utf16().collect();
+            let mut draw_rc = RECT { left: pad_x, top: pad_y, right: (w - pad_x).max(pad_x + 1), bottom: (h - pad_y).max(pad_y + 1) };
+            if !wide.is_empty() {
+                let _ = DrawTextW(
+                    hdc,
+                    &mut wide,
+                    &mut draw_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+            SelectObject(hdc, old_font);
+            let _ = DeleteObject(hfont);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DESTROY => {
+            TOOLTIP_HWND.store(0, Ordering::SeqCst);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn ensure_tooltip_thread() {
+    if TOOLTIP_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || unsafe {
+        TOOLTIP_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let cls_name = w!("LiquidTaskbarTooltipClass");
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(tooltip_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: cls_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            cls_name,
+            w!(""),
+            WS_POPUP,
+            0, 0, 100, 28,
+            None,
+            None,
+            hinst,
+            None,
+        ) else {
+            TOOLTIP_THREAD_ID.store(0, Ordering::SeqCst);
+            TOOLTIP_STARTED.store(false, Ordering::SeqCst);
+            return;
+        };
+        let corner_pref: u32 = 3; // DWMWCP_ROUNDSMALL
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(33),
+            &corner_pref as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let excl = crate::win32_shell::is_capture_excluded();
+        let _ = SetWindowDisplayAffinity(
+            hwnd,
+            if excl { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE },
+        );
+        TOOLTIP_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+        let _ = PostMessageW(hwnd, WM_APP_SHOW_TOOLTIP, WPARAM(0), LPARAM(0));
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).into() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        TOOLTIP_HWND.store(0, Ordering::SeqCst);
+        TOOLTIP_THREAD_ID.store(0, Ordering::SeqCst);
+        TOOLTIP_STARTED.store(false, Ordering::SeqCst);
+    });
+}
+
+pub fn show_dock_tooltip(
+    text: &str,
+    anchor_x: i32,
+    dock_top: i32,
+    dock_bottom: i32,
+    is_light: bool,
+) {
+    if text.trim().is_empty() || crate::win32_shell::is_shutdown_in_progress() {
+        hide_dock_tooltip();
+        return;
+    }
+    if let Ok(mut g) = tooltip_data().lock() {
+        *g = TooltipPayload {
+            text: text.trim().to_string(),
+            anchor_x,
+            dock_top,
+            dock_bottom,
+            is_light,
+        };
+    }
+    ensure_tooltip_thread();
+    let h = TOOLTIP_HWND.load(Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(h as *mut _), WM_APP_SHOW_TOOLTIP, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn hide_dock_tooltip() {
+    if let Ok(mut g) = tooltip_data().lock() {
+        g.text.clear();
+    }
+    let h = TOOLTIP_HWND.load(Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(h as *mut _), WM_APP_HIDE_TOOLTIP, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn sync_tooltip_display_affinity(_exclude: bool) {
+    let h = TOOLTIP_HWND.load(Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(h as *mut _),
+                WM_APP_SYNC_TOOLTIP_AFFINITY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+/// Tracks foreground changes plus low-level mouse clicks occurring outside `self_hwnd`,
+/// allowing `WS_EX_NOACTIVATE` popups/menus to dismiss reliably even on sub-millisecond clicks
+/// over the already-active foreground window or wallpaper.
+    pub fn poll_outside_interaction_seq(self_hwnd: HWND) -> u64 {
+    sync_outside_click_hook_bounds(self_hwnd);
+    let p_hwnd = HWND(PREVIEW_HWND_FOR_HOOK.load(Ordering::Relaxed) as *mut _);
+    if !p_hwnd.0.is_null() {
+        sync_preview_outside_click_bounds(p_hwnd);
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        let fg_raw = fg.0 as isize;
+        let prev_fg = PREV_FG_HWND.swap(fg_raw, Ordering::SeqCst);
+        if prev_fg != 0 && fg_raw != 0 && fg_raw != prev_fg && fg != self_hwnd && fg != p_hwnd {
+            OUTSIDE_CLICK_SEQ.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    OUTSIDE_CLICK_SEQ.load(Ordering::SeqCst)
 }
 
 pub fn launch_executable(exe_path: &str) {
@@ -519,6 +1291,19 @@ pub fn launch_executable(exe_path: &str) {
         return;
     }
     let _ = std::process::Command::new(exe_path).spawn();
+}
+
+pub fn is_os_reduced_motion() -> bool {
+    let mut anim: i32 = 1;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut anim as *mut i32 as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_ok() && anim == 0
 }
 
 #[cfg(test)]
@@ -543,7 +1328,121 @@ mod tests {
     }
 
     #[test]
+    fn encodes_multi_block_512x48_png_without_truncating_zlib_block_len() {
+        let rgba = vec![120u8; 512 * 48 * 4];
+        let png = encode_rgba_png_bytes(512, 48, &rgba);
+        // Raw scanlines = (512*4 + 1) * 48 = 98,352 bytes -> 2 DEFLATE stored blocks (5 bytes header each) + 2B zlib + 4B adler32
+        let idat_pos = png.windows(4).position(|w| w == b"IDAT").expect("IDAT chunk missing");
+        let idat_len = u32::from_be_bytes([png[idat_pos - 4], png[idat_pos - 3], png[idat_pos - 2], png[idat_pos - 1]]);
+        assert_eq!(idat_len as usize, 2 + (5 + 65535) + (5 + (98352 - 65535)) + 4);
+        assert_eq!(png[idat_pos + 6], 0x00); // first block BFINAL=0
+        assert_eq!(png[idat_pos + 6 + 5 + 65535], 0x01); // final block BFINAL=1
+    }
+
+    #[test]
     fn launch_empty_path_is_noop() {
         launch_executable("");
+    }
+
+    #[test]
+    fn icon_cache_skips_none_and_prunes_closed_hwnds() {
+        cache_icon_url("hwnd:999991", None);
+        {
+            let guard = icon_cache().lock().unwrap();
+            assert!(!guard.contains_key("hwnd:999991"));
+        }
+        cache_icon_url("hwnd:999992", Some("data:image/png;base64,abc"));
+        prune_closed_hwnd_icons(&[]);
+        let guard = icon_cache().lock().unwrap();
+        assert!(!guard.contains_key("hwnd:999992"));
+    }
+
+    #[test]
+    fn fullscreen_rect_check_matches_exact_monitor_coverage() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let fs = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let partial = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        assert!(is_rect_covering_monitor(fs, mon));
+        assert!(!is_rect_covering_monitor(partial, mon));
+    }
+
+    #[test]
+    fn invalid_hwnd_window_actions_are_safe_noops() {
+        activate_or_minimize_window(0);
+        activate_or_minimize_window(-12345);
+        minimize_window(0);
+        close_window(0);
+    }
+
+    #[test]
+    fn outside_rect_hit_test_matches_window_bounds() {
+        let wr = RECT { left: 580, top: 1000, right: 1340, bottom: 1070 };
+        assert!(!is_point_outside_rect(POINT { x: 580, y: 1000 }, wr));
+        assert!(!is_point_outside_rect(POINT { x: 900, y: 1035 }, wr));
+        assert!(is_point_outside_rect(POINT { x: 1340, y: 1035 }, wr));
+        assert!(is_point_outside_rect(POINT { x: 900, y: 999 }, wr));
+    }
+
+    #[test]
+    fn tooltip_rect_positions_above_bottom_below_top_and_clamps_multimonitor() {
+        let primary = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        // Bottom dock: tooltip sits cleanly 8px above dock_top without overlapping dock UI
+        let bot = compute_tooltip_rect(1200, 1008, 1070, 220, 28, primary);
+        assert_eq!(bot.bottom, 1000);
+        assert_eq!(bot.top, 972);
+        assert!(bot.left >= 8 && bot.right <= 1912);
+
+        // Top dock: tooltip sits cleanly 8px below dock_bottom
+        let top = compute_tooltip_rect(960, 10, 72, 180, 28, primary);
+        assert_eq!(top.top, 80);
+        assert_eq!(top.bottom, 108);
+
+        // Negative secondary monitor left/top coordinates with right-edge clamp
+        let sec = RECT { left: -1440, top: -180, right: 0, bottom: 720 };
+        let sec_edge = compute_tooltip_rect(-20, 648, 710, 200, 28, sec);
+        assert_eq!(sec_edge.right, -8);
+        assert_eq!(sec_edge.left, -208);
+        assert_eq!(sec_edge.bottom, 640);
+    }
+
+    #[test]
+    fn uwp_active_matches_frame_or_core_child_and_tooltip_scales_dpi() {
+        assert!(is_window_active_match(100, 200, 100));
+        assert!(is_window_active_match(100, 200, 200));
+        assert!(!is_window_active_match(100, 200, 300));
+        assert!(!is_window_active_match(0, 0, 0));
+
+        let (f96, w96, h96) = scale_tooltip_metrics(1.0, 140, 18);
+        let (f150, w150, h150) = scale_tooltip_metrics(1.5, 210, 27);
+        assert_eq!(f96, -14);
+        assert_eq!(f150, -21);
+        assert!(w150 > w96 && h150 > h96);
+    }
+
+    #[test]
+    fn app_identity_grouping_matches_exe_then_proc_and_excludes_self_watchdog() {
+        assert!(window_belongs_to_app(
+            r"C:\Windows\System32\notepad.exe",
+            "notepad.exe",
+            100,
+            r"c:\windows\system32\NOTEPAD.EXE",
+            "notepad.exe",
+            200
+        ));
+        assert!(!window_belongs_to_app(
+            r"C:\Program Files\AppA\app.exe",
+            "app.exe",
+            100,
+            r"C:\Program Files\AppB\app.exe",
+            "app.exe",
+            200
+        ));
+        assert!(window_belongs_to_app("", "Code.exe", 0, "", "code.exe", 555));
+        assert!(!window_belongs_to_app("", "app.exe", 10, "", "app.exe", 20));
+        assert!(is_excluded_executable_or_pid(42, 42, "anything.exe"));
+        assert!(is_excluded_executable_or_pid(99, 42, "taskbar-watchdog.exe"));
+        assert!(!is_excluded_executable_or_pid(99, 42, "notepad.exe"));
+        assert!(!activate_preview_window(0));
+        assert!(!close_window_checked(0));
     }
 }

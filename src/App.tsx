@@ -22,6 +22,9 @@ import { migrateStoredTheme, sanitizePinnedApps } from "./utils/themeMigration";
 
 const STORAGE_KEY = "liquid_taskbar_theme_v7";
 const PINNED_KEY = "liquid_taskbar_pinned_v1";
+const IS_SECONDARY_DOCK =
+  typeof window !== "undefined" &&
+  new URLSearchParams(window.location.search).get("window") === "dock";
 
 interface DockEnvironment {
   windows: DockAppItem[];
@@ -594,6 +597,7 @@ export default function App() {
         return;
       }
     }
+    if (IS_SECONDARY_DOCK) return;
     invoke<boolean>("set_native_taskbar_hidden", {
       hidden: theme.hideNativeTaskbar,
     })
@@ -602,6 +606,7 @@ export default function App() {
   }, [theme.hideNativeTaskbar]);
 
   useEffect(() => {
+    if (IS_SECONDARY_DOCK) return;
     invoke("set_exclude_from_capture", {
       exclude: theme.excludeFromCapture,
     }).catch(() => {});

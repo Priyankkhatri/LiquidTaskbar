@@ -37,11 +37,38 @@ export function usePersistentState<T>(
 
   useEffect(() => {
     try {
-      localStorage.setItem(key, JSON.stringify(state));
+      const serialized = JSON.stringify(state);
+      if (localStorage.getItem(key) !== serialized) {
+        localStorage.setItem(key, serialized);
+      }
     } catch {
       // ignore storage quota errors
     }
   }, [key, state]);
+
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== key || !e.newValue) return;
+      try {
+        const parsed: unknown = JSON.parse(e.newValue);
+        if (Array.isArray(fallback)) {
+          if (!Array.isArray(parsed)) return;
+          const next = migrate ? migrate(parsed as T, parsed as unknown as Partial<T>) : (parsed as T);
+          setState(next);
+          return;
+        }
+        if (isPlainObject(fallback) && isPlainObject(parsed)) {
+          const merged = { ...fallback, ...parsed } as T;
+          const next = migrate ? migrate(merged, parsed as Partial<T>) : merged;
+          setState(next);
+        }
+      } catch {
+        // ignore malformed cross-window storage updates
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [key]);
 
   return [state, setState] as const;
 }

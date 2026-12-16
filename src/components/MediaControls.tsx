@@ -8,7 +8,8 @@ export function MediaControls() {
         type="button"
         className="tray-icon-btn"
         onClick={() => invoke("media_control", { action: "prev" }).catch(() => {})}
-        title="Previous Track"
+        data-tooltip="Previous Track"
+        aria-label="Previous Track"
       >
         <SkipBack size={13} />
       </button>
@@ -16,7 +17,8 @@ export function MediaControls() {
         type="button"
         className="tray-icon-btn"
         onClick={() => invoke("media_control", { action: "play_pause" }).catch(() => {})}
-        title="Play / Pause"
+        data-tooltip="Play / Pause"
+        aria-label="Play / Pause"
       >
         <Play size={13} />
       </button>
@@ -24,7 +26,8 @@ export function MediaControls() {
         type="button"
         className="tray-icon-btn"
         onClick={() => invoke("media_control", { action: "next" }).catch(() => {})}
-        title="Next Track"
+        data-tooltip="Next Track"
+        aria-label="Next Track"
       >
         <SkipForward size={13} />
       </button>

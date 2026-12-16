@@ -6,19 +6,27 @@ import { DockAppItem } from "../types";
 interface Props {
   item: DockAppItem;
   left: number;
-  bottom: number;
+  anchorOffset: number;
+  isTopEdge?: boolean;
   onTogglePin: (item: DockAppItem) => void;
   onClose: () => void;
 }
 
-export function DockContextMenu({ item, left, bottom, onTogglePin, onClose }: Props) {
+export function DockContextMenu({
+  item,
+  left,
+  anchorOffset,
+  isTopEdge = false,
+  onTogglePin,
+  onClose,
+}: Props) {
   return (
     <motion.div
       className="dock-context-menu"
-      style={{ left, bottom }}
-      initial={{ opacity: 0, y: 8, scale: 0.94 }}
+      style={isTopEdge ? { left, top: anchorOffset, bottom: "auto" } : { left, bottom: anchorOffset }}
+      initial={{ opacity: 0, y: isTopEdge ? -8 : 8, scale: 0.94 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
-      exit={{ opacity: 0, y: 6, scale: 0.94 }}
+      exit={{ opacity: 0, y: isTopEdge ? -6 : 6, scale: 0.94, transition: { duration: 0.085 } }}
       transition={{ type: "spring", stiffness: 500, damping: 30 }}
       onClick={(e) => e.stopPropagation()}
     >

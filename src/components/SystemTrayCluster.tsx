@@ -47,7 +47,8 @@ export function SystemTrayCluster({ sys, mem, showSystemStats }: Props) {
           e.preventDefault();
           invoke("open_ms_settings", { page: "network-wifi" }).catch(() => {});
         }}
-        title={sys.wifiConnected ? "Click: Quick Settings | Right-click: Wi-Fi Settings" : "Disconnected"}
+        data-tooltip={sys.wifiConnected ? "Click: Quick Settings | Right-click: Wi-Fi Settings" : "Disconnected"}
+        aria-label={sys.wifiConnected ? "Click: Quick Settings | Right-click: Wi-Fi Settings" : "Disconnected"}
       >
         {sys.wifiConnected ? <Wifi size={15} /> : <WifiOff size={15} />}
       </button>
@@ -60,7 +61,8 @@ export function SystemTrayCluster({ sys, mem, showSystemStats }: Props) {
           e.preventDefault();
           invoke("adjust_volume", { delta: e.deltaY < 0 ? 1 : -1 }).catch(() => {});
         }}
-        title={`Volume: ${sys.isMuted ? "Muted" : `${sys.volumePercent}%`} (Click to mute, scroll to adjust)`}
+        data-tooltip={`Volume: ${sys.isMuted ? "Muted" : `${sys.volumePercent}%`} (Click to mute, scroll to adjust)`}
+        aria-label={`Volume: ${sys.isMuted ? "Muted" : `${sys.volumePercent}%`} (Click to mute, scroll to adjust)`}
       >
         {sys.isMuted || sys.volumePercent === 0 ? <VolumeX size={15} /> : <Volume2 size={15} />}
       </button>
@@ -68,7 +70,8 @@ export function SystemTrayCluster({ sys, mem, showSystemStats }: Props) {
       {showSystemStats && mem && (
         <span
           className="tray-battery-btn"
-          title={`RAM: ${mem.usedGb.toFixed(1)} / ${mem.totalGb.toFixed(1)} GB`}
+          data-tooltip={`RAM: ${mem.usedGb.toFixed(1)} / ${mem.totalGb.toFixed(1)} GB`}
+          aria-label={`RAM: ${mem.usedGb.toFixed(1)} / ${mem.totalGb.toFixed(1)} GB`}
         >
           {mem.memoryLoadPercent}% RAM
         </span>
@@ -83,7 +86,8 @@ export function SystemTrayCluster({ sys, mem, showSystemStats }: Props) {
             e.preventDefault();
             invoke("open_ms_settings", { page: "powersleep" }).catch(() => {});
           }}
-          title={`Battery: ${sys.batteryPercent}%${sys.isCharging ? " (Charging)" : ""} | Right-click: Power Settings`}
+          data-tooltip={`Battery: ${sys.batteryPercent}%${sys.isCharging ? " (Charging)" : ""} | Right-click: Power Settings`}
+          aria-label={`Battery: ${sys.batteryPercent}%${sys.isCharging ? " (Charging)" : ""} | Right-click: Power Settings`}
         >
           <BatteryIcon size={15} className={sys.isCharging ? "battery-charging" : ""} />
           <span>{sys.batteryPercent}%</span>

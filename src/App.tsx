@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { AnimatePresence, motion } from "framer-motion";
 import { Bell, Layers, LayoutGrid, SlidersHorizontal } from "lucide-react";
 import { CustomizerPanel } from "./components/CustomizerPanel";
+import { DockClock } from "./components/DockClock";
 import { DockContextMenu } from "./components/DockContextMenu";
 import { DockItem } from "./components/DockItem";
 import { LiquidBackdropCanvas } from "./components/LiquidBackdropCanvas";
@@ -12,7 +13,6 @@ import { getWebglLifecycleSnapshot, LiquidGlassSurface, WebglSurfaceStats } from
 import { MediaControls } from "./components/MediaControls";
 import { MemoryMetrics, SystemStatus, SystemTrayCluster } from "./components/SystemTrayCluster";
 import { usePersistentState } from "./hooks/usePersistentState";
-import { useSystemClock } from "./hooks/useSystemClock";
 import { useDockMotion } from "./motion/useDockMotion";
 import { usePreviewStateMachine } from "./motion/usePreviewStateMachine";
 import { BlurMode, DEFAULT_THEME, DockAppItem, GlassRendererMode, PinnedApp, ThemeConfig } from "./types";
@@ -147,8 +147,6 @@ export default function App() {
     }).catch(() => {});
   }, []);
 
-  const { timeText, dateText } = useSystemClock(theme.use24HourClock);
-
   const handleLumaFlip = useCallback((light: boolean) => {
     setIsLightBackdrop(light);
   }, []);
@@ -280,11 +278,13 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    const pollEnv = () => {
-      invoke<DockEnvironment>("get_dock_environment")
+    const pollEnv = (includeWindows = false) => {
+      invoke<DockEnvironment>("get_dock_environment", { includeWindows })
         .then((env) => {
           if (!active) return;
-          setOpenWindows((prev) => (areDockWindowsEqual(prev, env.windows) ? prev : env.windows));
+          if (includeWindows) {
+            setOpenWindows((prev) => (areDockWindowsEqual(prev, env.windows) ? prev : env.windows));
+          }
           setIsFullscreen((prev) => (prev === env.isFullscreen ? prev : env.isFullscreen));
           setCursorAtBottom((prev) => (prev === env.cursorAtBottom ? prev : env.cursorAtBottom));
           if (typeof env.outsideClickSeq === "number") {
@@ -310,7 +310,7 @@ export default function App() {
         })
         .catch(() => {});
     };
-    pollEnvRef.current = pollEnv;
+    pollEnvRef.current = () => pollEnv(true);
     const pollSystem = () => {
       invoke<SystemStatus>("get_system_status")
         .then((s) => {
@@ -327,12 +327,16 @@ export default function App() {
         })
         .catch(() => {});
     };
-    pollEnv();
+    pollEnv(true);
     pollSystem();
-    const wId = setInterval(pollEnv, 450);
+    const wId = setInterval(() => pollEnv(false), 450);
     const sId = setInterval(pollSystem, 2500);
+    const unlistenWindowsPromise = listen<DockAppItem[]>("dock-windows-updated", (ev) => {
+      if (!active || !Array.isArray(ev.payload)) return;
+      setOpenWindows((prev) => (areDockWindowsEqual(prev, ev.payload) ? prev : ev.payload));
+    });
     const unlistenWakePromise = listen("dock-env-refresh", () => {
-      if (active) pollEnv();
+      if (active) pollEnv(true);
     });
     const unlistenOutsidePromise = listen("dock-outside-click", () => {
       if (active) {
@@ -353,6 +357,7 @@ export default function App() {
       clearInterval(wId);
       clearInterval(sId);
       window.removeEventListener("keydown", onKeyDown);
+      unlistenWindowsPromise.then((u) => u()).catch(() => {});
       unlistenWakePromise.then((u) => u()).catch(() => {});
       unlistenOutsidePromise.then((u) => u()).catch(() => {});
     };
@@ -924,17 +929,7 @@ export default function App() {
         <div className="dock-right">
           <SystemTrayCluster sys={sys} mem={mem} showSystemStats={theme.showSystemStats} />
 
-          <button
-            type="button"
-            className="dock-clock-btn"
-            onClick={() => invoke("open_notifications").catch(() => {})}
-            onDoubleClick={() => invoke("open_ms_settings", { page: "dateandtime" }).catch(() => {})}
-            data-tooltip="Click: Notifications | Double-click: Date & Time Settings"
-            aria-label="Click: Notifications | Double-click: Date & Time Settings"
-          >
-            <span className="clock-time">{timeText}</span>
-            {theme.showDate && <span className="clock-date">{dateText}</span>}
-          </button>
+          <DockClock use24HourClock={theme.use24HourClock} showDate={theme.showDate} />
 
           <motion.button
             type="button"

@@ -614,6 +614,7 @@ pub struct DockInstanceState {
     pub label: String,
     pub device_name: String,
     pub is_primary: bool,
+    pub mon_rect: RECT,
     pub appbar_registered: bool,
     pub last_layout: Option<DockLayoutParams>,
 }
@@ -623,7 +624,13 @@ fn dock_instances() -> &'static Mutex<HashMap<isize, DockInstanceState>> {
     DOCK_INSTANCES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn register_dock_instance(hwnd: HWND, label: &str, device_name: &str, is_primary: bool) {
+pub fn register_dock_instance(
+    hwnd: HWND,
+    label: &str,
+    device_name: &str,
+    is_primary: bool,
+    mon_rect: RECT,
+) {
     let raw = hwnd.0 as isize;
     if raw == 0 {
         return;
@@ -634,11 +641,13 @@ pub fn register_dock_instance(hwnd: HWND, label: &str, device_name: &str, is_pri
                 s.label = label.to_string();
                 s.device_name = device_name.to_string();
                 s.is_primary = is_primary;
+                s.mon_rect = mon_rect;
             })
             .or_insert(DockInstanceState {
                 label: label.to_string(),
                 device_name: device_name.to_string(),
                 is_primary,
+                mon_rect,
                 appbar_registered: false,
                 last_layout: None,
             });
@@ -1271,7 +1280,16 @@ pub fn install_taskbar_recovery_hooks(dock_hwnd: HWND) {
 
 const LIFECYCLE_SUBCLASS_ID: usize = 0x4C54_4231;
 static LIFECYCLE_SUBCLASS_INSTALLED: AtomicBool = AtomicBool::new(false);
+static DISPLAY_TOPOLOGY_DIRTY: AtomicBool = AtomicBool::new(true);
 static SUSPEND_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub fn mark_display_topology_dirty() {
+    DISPLAY_TOPOLOGY_DIRTY.store(true, Ordering::SeqCst);
+}
+
+pub fn take_display_topology_dirty() -> bool {
+    DISPLAY_TOPOLOGY_DIRTY.swap(false, Ordering::SeqCst)
+}
 static RESUME_COUNT: AtomicU64 = AtomicU64::new(0);
 static DISPLAY_CHANGE_COUNT: AtomicU64 = AtomicU64::new(0);
 static DPI_CHANGE_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -1310,6 +1328,7 @@ pub fn handle_power_suspend() {
 
 pub fn handle_power_resume(hwnd: HWND) {
     RESUME_COUNT.fetch_add(1, Ordering::SeqCst);
+    mark_display_topology_dirty();
     crate::backdrop_capture::set_power_suspended(false);
     if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
         return;
@@ -1353,6 +1372,8 @@ pub fn handle_display_or_dpi_change(hwnd: HWND, is_dpi: bool) {
     } else {
         DISPLAY_CHANGE_COUNT.fetch_add(1, Ordering::SeqCst);
     }
+    mark_display_topology_dirty();
+    refresh_dock_instance_monitors();
     if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
         return;
     }
@@ -2634,13 +2655,8 @@ pub fn get_monitor_rect_for_hwnd(hwnd: HWND) -> RECT {
     if raw != 0 {
         if let Ok(map) = dock_instances().try_lock() {
             if let Some(st) = map.get(&raw) {
-                if let Some(m) = list_monitors().into_iter().find(|x| x.device_name == st.device_name) {
-                    return RECT {
-                        left: m.left,
-                        top: m.top,
-                        right: m.left + m.width,
-                        bottom: m.top + m.height,
-                    };
+                if st.mon_rect.right > st.mon_rect.left && st.mon_rect.bottom > st.mon_rect.top {
+                    return st.mon_rect;
                 }
             }
         }
@@ -2713,6 +2729,22 @@ pub fn should_reposition_dock(
             prev_tray,
             cur_tray,
         )
+}
+
+pub fn refresh_dock_instance_monitors() {
+    let mons = list_monitors();
+    if let Ok(mut map) = dock_instances().lock() {
+        for st in map.values_mut() {
+            if let Some(m) = mons.iter().find(|x| x.device_name == st.device_name) {
+                st.mon_rect = RECT {
+                    left: m.left,
+                    top: m.top,
+                    right: m.left + m.width,
+                    bottom: m.top + m.height,
+                };
+            }
+        }
+    }
 }
 
 pub fn needs_reposition_for_env_change(hwnd: HWND) -> bool {
@@ -2798,6 +2830,7 @@ pub fn reposition_dock_if_display_changed(hwnd: HWND) -> bool {
 
     if l.last_tray_hwnd != 0 && cur_tray != 0 && l.last_tray_hwnd != cur_tray {
         // Explorer restarted and cleared OS AppBar registrations + recreated Shell_TrayWnd.
+        crate::window_intelligence::request_reconcile();
         if let Ok(mut map) = dock_instances().lock() {
             if let Some(st) = map.get_mut(&raw) {
                 st.appbar_registered = false;

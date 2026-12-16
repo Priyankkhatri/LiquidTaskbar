@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::thread::JoinHandle;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, DuplicateHandle, BOOL, DUPLICATE_HANDLE_OPTIONS, HANDLE, HWND, LPARAM, POINT,
@@ -14,9 +15,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
-    GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HDC, HMONITOR, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY, SRCCOPY,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject,
+    SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE,
+    HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY, SRCCOPY,
 };
 use windows::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
@@ -25,20 +26,21 @@ use windows::Win32::System::Diagnostics::Debug::{
     SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, THREAD_ERROR_MODE,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, SetEvent, WaitForMultipleObjects,
+    CreateEventW, GetCurrentProcess, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
-    ABM_SETPOS, APPBARDATA,
+    ABM_SETPOS, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetCursorPos, GetWindowLongW, GetWindowRect,
-    IsWindowVisible, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST, SPIF_SENDCHANGE, SPI_GETWORKAREA,
-    SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, SendMessageTimeoutW,
+    SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE,
+    SPI_GETWORKAREA, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_NULL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 pub fn set_dock_visible(hwnd: HWND, visible: bool) {
@@ -47,9 +49,11 @@ pub fn set_dock_visible(hwnd: HWND, visible: bool) {
         if visible && !currently_visible {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         } else if !visible && currently_visible {
+            crate::win32_windows::hide_dock_tooltip();
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
+    crate::win32_windows::sync_outside_click_hook_bounds(hwnd);
 }
 
 pub fn is_cursor_at_bottom_edge(hwnd: HWND) -> bool {
@@ -57,7 +61,13 @@ pub fn is_cursor_at_bottom_edge(hwnd: HWND) -> bool {
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_ok() {
             let mon = get_primary_monitor_rect(hwnd);
-            return pt.y >= mon.bottom - 4 && pt.x >= mon.left && pt.x <= mon.right;
+            if pt.x < mon.left || pt.x > mon.right {
+                return false;
+            }
+            if DOCK_EDGE_IS_TOP.load(Ordering::SeqCst) {
+                return pt.y >= mon.top && pt.y <= mon.top + 4;
+            }
+            return pt.y >= mon.bottom - 4 && pt.y <= mon.bottom;
         }
     }
     false
@@ -65,8 +75,15 @@ pub fn is_cursor_at_bottom_edge(hwnd: HWND) -> bool {
 
 static APPBAR_REGISTERED: AtomicBool = AtomicBool::new(false);
 static NATIVE_TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static EXCLUDE_FROM_CAPTURE: AtomicBool = AtomicBool::new(false);
+static DOCK_EDGE_IS_TOP: AtomicBool = AtomicBool::new(false);
+static DOCK_PILL_PHYS_H: AtomicI32 = AtomicI32::new(62);
 static MAIN_DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn is_capture_excluded() -> bool {
+    EXCLUDE_FROM_CAPTURE.load(Ordering::SeqCst)
+}
 static RECOVERY_INSTALLED: AtomicBool = AtomicBool::new(false);
 const WATCHDOG_READY_TIMEOUT_MS: u32 = 1800;
 
@@ -74,8 +91,48 @@ static WATCHDOG_SEQ: AtomicU64 = AtomicU64::new(1);
 static SAVED_WORK_AREA: OnceLock<Mutex<Option<RECT>>> = OnceLock::new();
 static WATCHDOG_STATE: OnceLock<Mutex<Option<WatchdogHandle>>> = OnceLock::new();
 static WATCHDOG_LAST_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static TASKBAR_OP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static TRAY_GUARD_THREAD: OnceLock<Mutex<Option<JoinHandle<()>>>> = OnceLock::new();
+static TRAY_GUARD_STOP_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static LAST_RESTORATION_REPORT: OnceLock<Mutex<Option<RestorationReport>>> = OnceLock::new();
 
-#[derive(Serialize, Clone)]
+fn taskbar_op_lock() -> &'static Mutex<()> {
+    TASKBAR_OP_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn tray_guard_thread() -> &'static Mutex<Option<JoinHandle<()>>> {
+    TRAY_GUARD_THREAD.get_or_init(|| Mutex::new(None))
+}
+
+fn last_restoration_report() -> &'static Mutex<Option<RestorationReport>> {
+    LAST_RESTORATION_REPORT.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Clone)]
+struct DockLayoutParams {
+    mode: String,
+    edge: String,
+    logical_width: i32,
+    logical_height: i32,
+    logical_dock_height: i32,
+    logical_margin_bottom: i32,
+    last_mon: RECT,
+    last_scale_milli: i32,
+    last_tray_hwnd: isize,
+}
+
+static LAST_LAYOUT: OnceLock<Mutex<Option<DockLayoutParams>>> = OnceLock::new();
+static POSITION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn last_layout() -> &'static Mutex<Option<DockLayoutParams>> {
+    LAST_LAYOUT.get_or_init(|| Mutex::new(None))
+}
+
+fn position_lock() -> &'static Mutex<()> {
+    POSITION_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+#[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct WatchdogStatus {
     pub active: bool,
@@ -222,6 +279,27 @@ fn resolve_watchdog_exe() -> Option<PathBuf> {
     None
 }
 
+fn is_work_area_poisoned_fullscreen(orig: RECT, monitor: RECT, auto_hide: bool, primary_vis: bool) -> bool {
+    !auto_hide
+        && !primary_vis
+        && orig.left == monitor.left
+        && orig.top == monitor.top
+        && orig.right == monitor.right
+        && orig.bottom == monitor.bottom
+}
+
+fn derive_fallback_work_area(monitor: RECT, tray_rect: Option<RECT>) -> RECT {
+    let tray_h = tray_rect
+        .map(|r| (r.bottom - r.top).clamp(24, 120))
+        .unwrap_or(48);
+    RECT {
+        left: monitor.left,
+        top: monitor.top,
+        right: monitor.right,
+        bottom: (monitor.bottom - tray_h).max(monitor.top + 200),
+    }
+}
+
 fn get_or_capture_work_area() -> Option<RECT> {
     if let Ok(mut guard) = saved_work_area().lock() {
         if let Some(orig) = *guard {
@@ -238,19 +316,40 @@ fn get_or_capture_work_area() -> Option<RECT> {
             .is_ok()
         };
         if ok {
-            *guard = Some(orig);
-            return Some(orig);
+            let auto_hide = (get_shell_tray_state() & (ABS_AUTOHIDE as usize)) != 0;
+            let (primary_vis, tray_rc, mon) = unsafe {
+                let primary = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
+                    .unwrap_or(HWND(std::ptr::null_mut()));
+                let vis = !primary.0.is_null() && IsWindowVisible(primary).as_bool();
+                let mut tr = RECT::default();
+                let has_tr = !primary.0.is_null() && GetWindowRect(primary, &mut tr).is_ok();
+                let mon = get_primary_monitor_rect(primary);
+                (vis, if has_tr { Some(tr) } else { None }, mon)
+            };
+            let clean = if is_work_area_poisoned_fullscreen(orig, mon, auto_hide, primary_vis) {
+                derive_fallback_work_area(mon, tray_rc)
+            } else {
+                orig
+            };
+            *guard = Some(clean);
+            return Some(clean);
         }
     }
     None
 }
 
 pub fn ensure_watchdog_started() -> Result<(), String> {
+    if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
+        return Err("shutdown_in_progress".to_string());
+    }
     let Ok(mut guard) = watchdog_state().lock() else {
         let msg = "watchdog_state_mutex_poisoned".to_string();
         set_watchdog_error(Some(msg.clone()));
         return Err(msg);
     };
+    if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
+        return Err("shutdown_in_progress".to_string());
+    }
     if let Some(ref mut existing) = *guard {
         if matches!(existing.child.try_wait(), Ok(None)) {
             set_watchdog_error(None);
@@ -286,6 +385,7 @@ pub fn ensure_watchdog_started() -> Result<(), String> {
 
     let seq = WATCHDOG_SEQ.fetch_add(1, Ordering::SeqCst);
     let pid = std::process::id();
+    let dock_hwnd_raw = MAIN_DOCK_HWND.load(Ordering::SeqCst);
     let stop_event_name = format!("Local\\LiquidTaskbarWatchdogStop_{}_{}", pid, seq);
     let ready_event_name = format!("Local\\LiquidTaskbarWatchdogReady_{}_{}", pid, seq);
     let stop_wide = HSTRING::from(stop_event_name.as_str());
@@ -341,6 +441,9 @@ pub fn ensure_watchdog_started() -> Result<(), String> {
     cmd.arg("--pid").arg(pid.to_string());
     cmd.arg("--parent-handle")
         .arg((inherited_proc.0 as isize).to_string());
+    if dock_hwnd_raw != 0 {
+        cmd.arg("--dock-hwnd").arg(dock_hwnd_raw.to_string());
+    }
     cmd.arg("--stop-event").arg(&stop_event_name);
     cmd.arg("--ready-event").arg(&ready_event_name);
     cmd.arg("--work-area")
@@ -373,6 +476,14 @@ pub fn ensure_watchdog_started() -> Result<(), String> {
     }
 
     if wait_res == WAIT_OBJECT_0 {
+        if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
+            unsafe {
+                let _ = SetEvent(stop_handle);
+                let _ = CloseHandle(stop_handle);
+            }
+            let _ = child.wait();
+            return Err("shutdown_in_progress".to_string());
+        }
         *guard = Some(WatchdogHandle {
             child,
             stop_event_raw: stop_handle.0 as isize,
@@ -401,11 +512,35 @@ pub fn ensure_watchdog_started() -> Result<(), String> {
     Err(msg)
 }
 
-pub fn stop_watchdog() {
-    let taken = watchdog_state()
-        .lock()
-        .ok()
-        .and_then(|mut g| g.take());
+pub fn stop_watchdog_inner(non_blocking: bool) {
+    let taken = if non_blocking {
+        let start = std::time::Instant::now();
+        let mut res = None;
+        loop {
+            match watchdog_state().try_lock() {
+                Ok(mut g) => {
+                    res = g.take();
+                    break;
+                }
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    res = p.into_inner().take();
+                    break;
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if start.elapsed() >= std::time::Duration::from_millis(160) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+        res
+    } else {
+        match watchdog_state().lock() {
+            Ok(mut g) => g.take(),
+            Err(p) => p.into_inner().take(),
+        }
+    };
     let Some(mut h) = taken else {
         return;
     };
@@ -415,7 +550,7 @@ pub fn stop_watchdog() {
         let _ = CloseHandle(ev);
     }
     let start = std::time::Instant::now();
-    while start.elapsed() < std::time::Duration::from_millis(250) {
+    while start.elapsed() < std::time::Duration::from_millis(450) {
         if let Ok(Some(_)) = h.child.try_wait() {
             return;
         }
@@ -423,6 +558,10 @@ pub fn stop_watchdog() {
     }
     let _ = h.child.kill();
     let _ = h.child.wait();
+}
+
+pub fn stop_watchdog() {
+    stop_watchdog_inner(false);
 }
 
 pub fn get_watchdog_status() -> WatchdogStatus {
@@ -474,19 +613,56 @@ fn expand_work_area_to_fullscreen() {
     }
 }
 
-fn restore_work_area() {
-    unsafe {
-        if let Ok(mut guard) = saved_work_area().lock() {
-            if let Some(mut orig) = guard.take() {
+pub fn clamp_work_area_to_monitor(orig: RECT, monitor: RECT) -> RECT {
+    let mon_w = (monitor.right - monitor.left).max(1);
+    let mon_h = (monitor.bottom - monitor.top).max(1);
+    let left = orig.left.clamp(monitor.left, monitor.right - 1);
+    let top = orig.top.clamp(monitor.top, monitor.bottom - 1);
+    let right = orig.right.clamp(left + (mon_w.min(64)), monitor.right);
+    let bottom = orig.bottom.clamp(top + (mon_h.min(64)), monitor.bottom);
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+fn restore_work_area_inner(non_blocking: bool) {
+    let guard_res = if non_blocking {
+        saved_work_area().try_lock().ok()
+    } else {
+        match saved_work_area().lock() {
+            Ok(g) => Some(g),
+            Err(poisoned) => Some(poisoned.into_inner()),
+        }
+    };
+    if let Some(mut guard) = guard_res {
+        if let Some(orig) = guard.take() {
+            unsafe {
+                let mon = if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+                    if !primary.0.is_null() {
+                        get_primary_monitor_rect(primary)
+                    } else {
+                        get_primary_monitor_rect(HWND(std::ptr::null_mut()))
+                    }
+                } else {
+                    get_primary_monitor_rect(HWND(std::ptr::null_mut()))
+                };
+                let mut clamped = clamp_work_area_to_monitor(orig, mon);
                 let _ = SystemParametersInfoW(
                     SPI_SETWORKAREA,
                     0,
-                    Some(&mut orig as *mut RECT as *mut c_void),
+                    Some(&mut clamped as *mut RECT as *mut c_void),
                     SPIF_SENDCHANGE,
                 );
             }
         }
     }
+}
+
+fn restore_work_area() {
+    restore_work_area_inner(false);
 }
 
 #[allow(dead_code)]
@@ -498,6 +674,173 @@ pub fn get_shell_tray_state() -> usize {
         };
         SHAppBarMessage(ABM_GETSTATE, &mut abd) as usize
     }
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayRestorationOutcome {
+    pub hwnd: isize,
+    pub class_name: String,
+    pub monitor: String,
+    pub valid_hwnd: bool,
+    pub explorer_pid: u32,
+    pub was_visible: bool,
+    pub visible_after: bool,
+    pub restored_ok: bool,
+    pub auto_hide_enabled: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RestorationReport {
+    pub complete: bool,
+    pub auto_hide_state: usize,
+    pub displays: Vec<DisplayRestorationOutcome>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellDiagnostics {
+    pub auto_hide_state: usize,
+    pub work_area: [i32; 4],
+    pub saved_work_area: Option<[i32; 4]>,
+    pub native_taskbar_hidden: bool,
+    pub appbar_registered: bool,
+    pub shutdown_in_progress: bool,
+    pub watchdog: WatchdogStatus,
+    pub displays: Vec<DisplayRestorationOutcome>,
+    pub last_restoration: Option<RestorationReport>,
+}
+
+unsafe extern "system" fn collect_tray_hwnds_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let mut class_buf = [0u16; 128];
+    let len = GetClassNameW(hwnd, &mut class_buf);
+    if len > 0 {
+        let name = String::from_utf16_lossy(&class_buf[..len as usize]);
+        if name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd" {
+            let out = &mut *(lparam.0 as *mut Vec<(isize, String)>);
+            out.push((hwnd.0 as isize, name));
+        }
+    }
+    BOOL(1)
+}
+
+fn enumerate_live_tray_windows() -> Vec<(isize, String)> {
+    let mut found: Vec<(isize, String)> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect_tray_hwnds_cb),
+            LPARAM(&mut found as *mut Vec<(isize, String)> as isize),
+        );
+        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+            if !primary.0.is_null() {
+                let raw = primary.0 as isize;
+                if !found.iter().any(|(h, _)| *h == raw) {
+                    found.push((raw, "Shell_TrayWnd".to_string()));
+                }
+            }
+        }
+    }
+    found
+}
+
+fn inspect_tray_display(hwnd: HWND, class_name: &str, auto_hide: bool) -> DisplayRestorationOutcome {
+    unsafe {
+        let valid = IsWindow(hwnd).as_bool();
+        let mut pid = 0u32;
+        if valid {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        let vis = valid && IsWindowVisible(hwnd).as_bool();
+        let mut mon_name = String::from("UNKNOWN");
+        if valid {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi = MONITORINFOEXW::default();
+            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi.monitorInfo).as_bool() {
+                let end = mi
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(mi.szDevice.len());
+                mon_name = String::from_utf16_lossy(&mi.szDevice[..end]);
+            }
+        }
+        DisplayRestorationOutcome {
+            hwnd: hwnd.0 as isize,
+            class_name: class_name.to_string(),
+            monitor: mon_name,
+            valid_hwnd: valid,
+            explorer_pid: pid,
+            was_visible: vis,
+            visible_after: vis,
+            restored_ok: vis,
+            auto_hide_enabled: auto_hide,
+            error: if valid {
+                None
+            } else {
+                Some("invalid_hwnd".to_string())
+            },
+        }
+    }
+}
+
+/// Restores all live native taskbars (`Shell_TrayWnd` and every `Shell_SecondaryTrayWnd`),
+/// continuing across remaining monitors even if any individual monitor fails, and verifies
+/// resulting `IsWindowVisible` state without mutating `ABM_SETSTATE`.
+pub fn restore_all_native_taskbars() -> RestorationReport {
+    let abm_state = get_shell_tray_state();
+    let auto_hide = (abm_state & (ABS_AUTOHIDE as usize)) != 0;
+    let items = enumerate_live_tray_windows();
+    let mut displays = Vec::with_capacity(items.len());
+    let mut all_ok = !items.is_empty();
+
+    for (raw, cls) in items {
+        let hwnd = HWND(raw as *mut c_void);
+        let mut outcome = inspect_tray_display(hwnd, &cls, auto_hide);
+        if !outcome.valid_hwnd {
+            all_ok = false;
+            displays.push(outcome);
+            continue;
+        }
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                if !IsWindowVisible(hwnd).as_bool() {
+                    for _ in 0..3 {
+                        let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        if IsWindowVisible(hwnd).as_bool() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let after_vis = IsWindowVisible(hwnd).as_bool();
+            outcome.visible_after = after_vis;
+            outcome.restored_ok = after_vis;
+            if !after_vis {
+                outcome.error = Some("show_window_failed_to_reveal".to_string());
+                all_ok = false;
+                eprintln!(
+                    "[LiquidTaskbar][RESTORE_WARN] Failed to restore {} (hwnd={}, mon={})",
+                    outcome.class_name, outcome.hwnd, outcome.monitor
+                );
+            }
+        }
+        displays.push(outcome);
+    }
+
+    let report = RestorationReport {
+        complete: all_ok,
+        auto_hide_state: abm_state,
+        displays,
+    };
+    if let Ok(mut g) = last_restoration_report().try_lock() {
+        *g = Some(report.clone());
+    }
+    report
 }
 
 unsafe extern "system" fn enum_tray_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -528,16 +871,30 @@ pub fn watchdog_status() -> (bool, Option<u32>) {
 }
 
 pub fn set_native_taskbar_visible(visible: bool) -> bool {
+    let _op_guard = taskbar_op_lock().lock().ok();
     if !visible {
+        if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
+            return false;
+        }
+        // If our own AppBar is active right before capturing Explorer's baseline work area,
+        // temporarily unregister it so SAVED_WORK_AREA never captures our 1020px AppBar slab.
+        let main_raw = MAIN_DOCK_HWND.load(Ordering::SeqCst);
+        let was_appbar = if main_raw != 0 && APPBAR_REGISTERED.load(Ordering::SeqCst) {
+            unregister_appbar(HWND(main_raw as *mut c_void))
+        } else {
+            false
+        };
         // Fail-closed startup: work area capture + watchdog spawn + readiness handshake must ALL succeed
         // BEFORE hiding Shell_TrayWnd or altering SPI_SETWORKAREA.
         if get_or_capture_work_area().is_none() {
             set_watchdog_error(Some("failed_to_capture_work_area".to_string()));
             eprintln!("[LiquidTaskbar][SAFE_MODE] Work area capture failed; keeping native Shell_TrayWnd visible.");
             NATIVE_TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
+            let _ = restore_all_native_taskbars();
             write_shell_status_snapshot();
             return false;
         }
+        let _ = was_appbar;
         if let Err(reason) = ensure_watchdog_started() {
             if !NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst) {
                 if let Ok(mut g) = saved_work_area().lock() {
@@ -548,37 +905,115 @@ pub fn set_native_taskbar_visible(visible: bool) -> bool {
                 "[LiquidTaskbar][SAFE_MODE] Watchdog failed to initialize ({reason}); keeping native Shell_TrayWnd and work area untouched."
             );
             NATIVE_TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
+            let _ = restore_all_native_taskbars();
             write_shell_status_snapshot();
             return false;
         }
-    } else {
-        stop_watchdog();
-    }
-    unsafe {
-        if !visible {
-            expand_work_area_to_fullscreen();
+        if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
+            NATIVE_TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
+            let _ = restore_all_native_taskbars();
+            restore_work_area();
+            stop_watchdog();
+            write_shell_status_snapshot();
+            return false;
         }
-        let _ = EnumWindows(Some(enum_tray_windows_cb), LPARAM(if visible { 1 } else { 0 }));
-        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
-            if !primary.0.is_null() {
-                let _ = ShowWindow(primary, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        expand_work_area_to_fullscreen();
+        NATIVE_TASKBAR_HIDDEN.store(true, Ordering::SeqCst);
+        unsafe {
+            let _ = EnumWindows(Some(enum_tray_windows_cb), LPARAM(0));
+            if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+                if !primary.0.is_null() {
+                    let _ = ShowWindow(primary, SW_HIDE);
+                }
             }
         }
-        if visible {
-            restore_work_area();
-        }
+        write_shell_status_snapshot();
+        return true;
     }
-    NATIVE_TASKBAR_HIDDEN.store(!visible, Ordering::SeqCst);
+
+    // Restoration path: publish false BEFORE calling ShowWindow so tray_guard can never race SW_HIDE.
+    NATIVE_TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
+    let _report = restore_all_native_taskbars();
+    restore_work_area();
+    stop_watchdog();
     write_shell_status_snapshot();
     true
 }
 
+pub fn is_shutdown_in_progress() -> bool {
+    SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst)
+}
+
+fn signal_tray_guard_stop_and_join(non_blocking: bool) {
+    let ev_raw = TRAY_GUARD_STOP_HANDLE.load(Ordering::SeqCst);
+    if ev_raw != 0 {
+        unsafe {
+            let _ = SetEvent(HANDLE(ev_raw as *mut c_void));
+        }
+    }
+    if non_blocking {
+        return;
+    }
+    let handle = tray_guard_thread().lock().ok().and_then(|mut g| g.take());
+    if let Some(jh) = handle {
+        if std::thread::current().id() != jh.thread().id() {
+            let _ = jh.join();
+        }
+    }
+}
+
 pub fn restore_shell_on_termination() {
+    SHUTDOWN_IN_PROGRESS.store(true, Ordering::SeqCst);
+    NATIVE_TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
+    crate::backdrop_capture::signal_stop_worker();
+    crate::dwm_preview::shutdown_preview_host();
+    crate::win32_windows::hide_dock_tooltip();
+    crate::win32_windows::stop_outside_click_hook();
+
+    // Wake tray_guard immediately and wait briefly for any in-flight guard iteration to finish
+    // BEFORE revealing native taskbars and shutting down the watchdog.
+    let ev_raw = TRAY_GUARD_STOP_HANDLE.load(Ordering::SeqCst);
+    if ev_raw != 0 {
+        unsafe {
+            let _ = SetEvent(HANDLE(ev_raw as *mut c_void));
+        }
+    }
+    let _op_guard = {
+        let start = std::time::Instant::now();
+        let mut acquired = None;
+        loop {
+            match taskbar_op_lock().try_lock() {
+                Ok(g) => {
+                    acquired = Some(g);
+                    break;
+                }
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    acquired = Some(p.into_inner());
+                    break;
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if start.elapsed() >= std::time::Duration::from_millis(320) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+        acquired
+    };
+    if _op_guard.is_some() {
+        signal_tray_guard_stop_and_join(false);
+    }
+
     let hwnd_val = MAIN_DOCK_HWND.load(Ordering::SeqCst);
     if hwnd_val != 0 {
         unregister_appbar(HWND(hwnd_val as *mut c_void));
     }
-    set_native_taskbar_visible(true);
+    let _ = restore_all_native_taskbars();
+    restore_work_area_inner(true);
+    NATIVE_TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
+    stop_watchdog_inner(true);
+    write_shell_status_snapshot();
 }
 
 unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
@@ -622,26 +1057,129 @@ pub fn is_native_taskbar_hidden() -> bool {
     NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst)
 }
 
+pub fn get_shell_diagnostics() -> ShellDiagnostics {
+    let abm_state = get_shell_tray_state();
+    let auto_hide = (abm_state & (ABS_AUTOHIDE as usize)) != 0;
+    let mut wa = RECT::default();
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut wa as *mut RECT as *mut c_void),
+            Default::default(),
+        );
+    }
+    let saved = saved_work_area()
+        .try_lock()
+        .ok()
+        .and_then(|g| *g)
+        .map(|r| [r.left, r.top, r.right, r.bottom]);
+    let displays = enumerate_live_tray_windows()
+        .into_iter()
+        .map(|(raw, cls)| inspect_tray_display(HWND(raw as *mut c_void), &cls, auto_hide))
+        .collect();
+    let last_restoration = last_restoration_report()
+        .try_lock()
+        .ok()
+        .and_then(|g| g.clone());
+    ShellDiagnostics {
+        auto_hide_state: abm_state,
+        work_area: [wa.left, wa.top, wa.right, wa.bottom],
+        saved_work_area: saved,
+        native_taskbar_hidden: is_native_taskbar_hidden(),
+        appbar_registered: APPBAR_REGISTERED.load(Ordering::SeqCst),
+        shutdown_in_progress: SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst),
+        watchdog: get_watchdog_status(),
+        displays,
+        last_restoration,
+    }
+}
+
+fn is_window_responsive(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        let mut _res = 0usize;
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            windows::Win32::Foundation::WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            150,
+            Some(&mut _res),
+        )
+        .0 != 0
+    }
+}
+
 pub fn start_tray_guard() {
-    std::thread::spawn(|| loop {
-        std::thread::sleep(std::time::Duration::from_millis(600));
-        if NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst) {
+    let Ok(mut slot) = tray_guard_thread().lock() else {
+        return;
+    };
+    if slot.is_some() {
+        return;
+    }
+    if TRAY_GUARD_STOP_HANDLE.load(Ordering::SeqCst) == 0 {
+        if let Ok(ev) = unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
+            if !ev.0.is_null() {
+                TRAY_GUARD_STOP_HANDLE.store(ev.0 as isize, Ordering::SeqCst);
+            }
+        }
+    }
+    let jh = std::thread::spawn(|| {
+        loop {
+            let ev_raw = TRAY_GUARD_STOP_HANDLE.load(Ordering::SeqCst);
+            if ev_raw != 0 {
+                let wres = unsafe { WaitForSingleObject(HANDLE(ev_raw as *mut c_void), 600) };
+                if wres == WAIT_OBJECT_0 {
+                    break;
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+            }
+            if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(_op_guard) = taskbar_op_lock().try_lock() else {
+                continue;
+            };
+            if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst)
+                || !NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst)
+            {
+                continue;
+            }
             if let Err(reason) = ensure_watchdog_started() {
                 eprintln!(
                     "[LiquidTaskbar][SAFE_MODE] Watchdog respawn failed ({reason}); restoring native Shell_TrayWnd."
                 );
+                drop(_op_guard);
                 let _ = set_native_taskbar_visible(true);
+                continue;
+            }
+            if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst)
+                || !NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst)
+            {
                 continue;
             }
             unsafe {
                 if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
-                    if !primary.0.is_null() && IsWindowVisible(primary).as_bool() {
+                    if !primary.0.is_null()
+                        && IsWindowVisible(primary).as_bool()
+                        && is_window_responsive(primary)
+                    {
+                        // Synchronous ordered hide (never out-of-order ShowWindowAsync) after verifying responsive Explorer.
                         let _ = ShowWindow(primary, SW_HIDE);
                     }
                 }
             }
         }
     });
+    *slot = Some(jh);
 }
 
 pub fn apply_toolwindow_style(hwnd: HWND) {
@@ -664,16 +1202,38 @@ pub fn set_exclude_from_capture(hwnd: HWND, exclude: bool) {
             if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE },
         );
     }
+    crate::win32_windows::sync_tooltip_display_affinity(exclude);
+    crate::dwm_preview::sync_preview_display_affinity();
+}
+
+pub fn sync_hwnd_capture_affinity(hwnd: HWND, exclude: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowDisplayAffinity(
+            hwnd,
+            if exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE },
+        );
+    }
 }
 
 #[cfg(debug_assertions)]
 static DEBUG_FREEZE_MODE: AtomicBool = AtomicBool::new(false);
 #[cfg(debug_assertions)]
-static DEBUG_FROZEN_SAMPLE: OnceLock<Mutex<Option<BackdropSample>>> = OnceLock::new();
+static DEBUG_FROZEN_SAMPLE: OnceLock<Mutex<Option<(BackdropSample, Vec<u8>)>>> = OnceLock::new();
 
 #[cfg(debug_assertions)]
-fn debug_frozen_sample() -> &'static Mutex<Option<BackdropSample>> {
+fn debug_frozen_sample() -> &'static Mutex<Option<(BackdropSample, Vec<u8>)>> {
     DEBUG_FROZEN_SAMPLE.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn get_debug_frozen_frame_if_active() -> Option<(BackdropSample, Vec<u8>)> {
+    if !DEBUG_FREEZE_MODE.load(Ordering::SeqCst) {
+        return None;
+    }
+    debug_frozen_sample().lock().ok().and_then(|g| g.clone())
 }
 
 #[cfg(debug_assertions)]
@@ -746,7 +1306,7 @@ pub fn start_debug_capture_bridge(hwnd_val: isize, app: tauri::AppHandle) {
                                 }
                             }
                             if let Ok(mut g) = debug_frozen_sample().lock() {
-                                *g = Some(sample);
+                                *g = Some((sample, raw_rgba));
                             }
                             DEBUG_FREEZE_MODE.store(true, Ordering::SeqCst);
                         }
@@ -849,6 +1409,33 @@ mod tests {
     }
 
     #[test]
+    fn poisoned_fullscreen_work_area_detection_preserves_autohide() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let full = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let normal_wa = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        assert!(is_work_area_poisoned_fullscreen(full, mon, false, false));
+        assert!(!is_work_area_poisoned_fullscreen(full, mon, true, false));
+        assert!(!is_work_area_poisoned_fullscreen(full, mon, false, true));
+        assert!(!is_work_area_poisoned_fullscreen(normal_wa, mon, false, false));
+
+        let derived = derive_fallback_work_area(
+            mon,
+            Some(RECT { left: 0, top: 1032, right: 1920, bottom: 1080 }),
+        );
+        assert_eq!(derived.bottom, 1032);
+    }
+
+    #[test]
+    fn restore_all_native_taskbars_reports_displays_and_is_idempotent() {
+        let r1 = restore_all_native_taskbars();
+        let r2 = restore_all_native_taskbars();
+        assert!(!r1.displays.is_empty());
+        assert!(r1.complete);
+        assert!(r2.complete);
+        assert!(r1.displays.iter().any(|d| d.class_name == "Shell_TrayWnd" && d.visible_after));
+    }
+
+    #[test]
     fn native_taskbar_visibility_preserves_windows_autohide_state() {
         let state_before = get_shell_tray_state();
         let was_hidden = is_native_taskbar_hidden();
@@ -876,6 +1463,253 @@ mod tests {
         let p95 = samples[(samples.len() * 95 / 100).min(samples.len() - 1)];
         let max = *samples.last().unwrap();
         println!("capture_us (n={}): avg={}us, p95={}us, max={}us", samples.len(), avg, p95, max);
+    }
+
+    #[test]
+    fn benchmark_capture_stage_breakdown() {
+        unsafe {
+            let screen_dc = GetDC(None);
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let dst_w = 512i32;
+            let dst_h = 48i32;
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: dst_w,
+                    biHeight: -dst_h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+            let hbm = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0).unwrap();
+            let old = SelectObject(mem_dc, hbm);
+            let mut buf = vec![0u8; (dst_w * dst_h * 4) as usize];
+
+            // Warmup 3
+            for _ in 0..3 {
+                let _ = StretchBlt(mem_dc, 0, 0, dst_w, dst_h, screen_dc, 550, 1010, 820, 60, SRCCOPY);
+            }
+
+            let mut t_halftone = Vec::new();
+            let mut t_coloroncolor = Vec::new();
+            let mut t_bitblt_full = Vec::new();
+            let mut t_pixel_proc = Vec::new();
+            let mut t_b64 = Vec::new();
+
+            SetStretchBltMode(mem_dc, HALFTONE);
+            for _ in 0..20 {
+                let t0 = std::time::Instant::now();
+                let _ = StretchBlt(mem_dc, 0, 0, dst_w, dst_h, screen_dc, 550, 1010, 820, 60, SRCCOPY);
+                t_halftone.push(t0.elapsed().as_micros() as u64);
+            }
+
+            SetStretchBltMode(mem_dc, windows::Win32::Graphics::Gdi::COLORONCOLOR);
+            for _ in 0..20 {
+                let t0 = std::time::Instant::now();
+                let _ = StretchBlt(mem_dc, 0, 0, dst_w, dst_h, screen_dc, 550, 1010, 820, 60, SRCCOPY);
+                t_coloroncolor.push(t0.elapsed().as_micros() as u64);
+
+                let t1 = std::time::Instant::now();
+                std::ptr::copy_nonoverlapping(bits_ptr as *const u8, buf.as_mut_ptr(), buf.len());
+                let mut luma_sum: f64 = 0.0;
+                for px in buf.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                    px[3] = 255;
+                    luma_sum += (0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64) / 255.0;
+                }
+                let _ = fnv1a_64_hex(&buf);
+                let _ = luma_sum;
+                t_pixel_proc.push(t1.elapsed().as_micros() as u64);
+
+                let t2 = std::time::Instant::now();
+                let _ = crate::utils::encode_base64(&buf);
+                t_b64.push(t2.elapsed().as_micros() as u64);
+            }
+
+            // Persistent 1:1 BitBlt (no resize) of 820x60
+            let bmi_full = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 820,
+                    biHeight: -60,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut full_ptr: *mut c_void = std::ptr::null_mut();
+            let hbm_full = CreateDIBSection(mem_dc, &bmi_full, DIB_RGB_COLORS, &mut full_ptr, None, 0).unwrap();
+            let _ = SelectObject(mem_dc, hbm_full);
+            for _ in 0..20 {
+                let t0 = std::time::Instant::now();
+                let _ = windows::Win32::Graphics::Gdi::BitBlt(mem_dc, 0, 0, 820, 60, screen_dc, 550, 1010, SRCCOPY);
+                t_bitblt_full.push(t0.elapsed().as_micros() as u64);
+            }
+
+            SelectObject(mem_dc, old);
+            let _ = DeleteObject(hbm);
+            let _ = DeleteObject(hbm_full);
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(None, screen_dc);
+
+            fn avg(v: &[u64]) -> u64 { v.iter().sum::<u64>() / v.len() as u64 }
+            println!(
+                "GDI_BREAKDOWN: StretchBlt_HALFTONE={}us StretchBlt_COLORONCOLOR={}us BitBlt_820x60={}us PixelSwapLumaHash={}us Base64={}us",
+                avg(&t_halftone), avg(&t_coloroncolor), avg(&t_bitblt_full), avg(&t_pixel_proc), avg(&t_b64)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "Hardware DXGI vs GDI and WDA_EXCLUDEFROMCAPTURE popup verification probe"]
+    fn benchmark_dxgi_vs_gdi_and_exclusion() {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+            D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        use windows::Win32::Graphics::Dxgi::{
+            IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, DXGI_OUTDUPL_FRAME_INFO,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, ShowWindow, SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_POPUP,
+        };
+
+        unsafe {
+            let mut device: Option<ID3D11Device> = None;
+            let mut ctx: Option<ID3D11DeviceContext> = None;
+            let res = D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut ctx),
+            );
+            if let Err(e) = res {
+                println!("DXGI_UNAVAILABLE: D3D11CreateDevice failed: {:?}", e);
+                return;
+            }
+            let device = device.unwrap();
+            let ctx = ctx.unwrap();
+            let dxgi_dev: IDXGIDevice = device.cast().unwrap();
+            let adapter = dxgi_dev.GetAdapter().unwrap();
+            let output = adapter.EnumOutputs(0).unwrap();
+            let output1: IDXGIOutput1 = output.cast().unwrap();
+            let dupl: IDXGIOutputDuplication = match output1.DuplicateOutput(&device) {
+                Ok(d) => d,
+                Err(e) => {
+                    println!("DXGI_DUPL_UNAVAILABLE: DuplicateOutput failed: {:?}", e);
+                    return;
+                }
+            };
+
+            let roi_w = 820u32;
+            let roi_h = 60u32;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: roi_w,
+                Height: roi_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging: Option<ID3D11Texture2D> = None;
+            device.CreateTexture2D(&desc, None, Some(&mut staging)).unwrap();
+            let staging = staging.unwrap();
+
+            // Create an excluded green test window over the capture ROI to verify WDA_EXCLUDEFROMCAPTURE behavior in DXGI
+            let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap();
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                w!("Static"),
+                w!("DXGI_EXCL_PROBE"),
+                WS_POPUP,
+                550,
+                1000,
+                400,
+                60,
+                None,
+                None,
+                hinst,
+                None,
+            ).unwrap_or_default();
+            if !hwnd.0.is_null() {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                // Paint bright green inside hwnd
+                let hdc = GetDC(hwnd);
+                let brush = windows::Win32::Graphics::Gdi::CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x0000FF00));
+                let r = RECT { left: 0, top: 0, right: 400, bottom: 60 };
+                windows::Win32::Graphics::Gdi::FillRect(hdc, &r, brush);
+                let _ = DeleteObject(brush);
+                ReleaseDC(hwnd, hdc);
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+
+            let mut acq_times = Vec::new();
+            let mut timeout_times = Vec::new();
+            let mut captured_center = [0u8; 3];
+            for iter in 0..25 {
+                let t0 = std::time::Instant::now();
+                let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                let mut res_opt = None;
+                match dupl.AcquireNextFrame(if iter == 0 { 100 } else { 0 }, &mut info, &mut res_opt) {
+                    Ok(()) => {
+                        if let Some(res_iface) = res_opt {
+                            let tex: ID3D11Texture2D = res_iface.cast().unwrap();
+                            let src_box = D3D11_BOX { left: 550, top: 1000, front: 0, right: 550 + roi_w, bottom: 1000 + roi_h, back: 1 };
+                            ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, &tex, 0, Some(&src_box));
+                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                            ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+                            let row = std::slice::from_raw_parts((mapped.pData as *const u8).add((30 * mapped.RowPitch) as usize), (roi_w * 4) as usize);
+                            captured_center = [row[200 * 4 + 2], row[200 * 4 + 1], row[200 * 4]];
+                            ctx.Unmap(&staging, 0);
+                            acq_times.push(t0.elapsed().as_micros() as u64);
+                        }
+                        let _ = dupl.ReleaseFrame();
+                    }
+                    Err(_) => {
+                        timeout_times.push(t0.elapsed().as_micros() as u64);
+                    }
+                }
+                if !hwnd.0.is_null() {
+                    let hdc = GetDC(hwnd);
+                    let brush = windows::Win32::Graphics::Gdi::CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x0000FF00));
+                    let r = RECT { left: 0, top: 0, right: 400, bottom: 60 };
+                    windows::Win32::Graphics::Gdi::FillRect(hdc, &r, brush);
+                    let _ = DeleteObject(brush);
+                    ReleaseDC(hwnd, hdc);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !hwnd.0.is_null() {
+                let _ = DestroyWindow(hwnd);
+            }
+            let acq_avg = if acq_times.is_empty() { 0 } else { acq_times.iter().sum::<u64>() / acq_times.len() as u64 };
+            let to_avg = if timeout_times.is_empty() { 0 } else { timeout_times.iter().sum::<u64>() / timeout_times.len() as u64 };
+            println!(
+                "DXGI_BENCH: acqCount={} acqAvg={}us timeoutCount={} toAvg={}us centerRGB={:?} (green [0,255,0] would mean self-capture leak!)",
+                acq_times.len(), acq_avg, timeout_times.len(), to_avg, captured_center
+            );
+        }
     }
 
     #[test]
@@ -997,6 +1831,99 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         assert_eq!(res, Err("watchdog_not_executable_image".to_string()));
     }
+
+    #[test]
+    fn non_excluded_strip_avoids_top_edge_self_capture_and_negative_y() {
+        let mon = RECT {
+            left: 0,
+            top: -900,
+            right: 1920,
+            bottom: 0,
+        };
+        let top_wr = RECT {
+            left: 500,
+            top: -890,
+            right: 1400,
+            bottom: -830,
+        };
+        let (sy_top, sh_top) = compute_non_excluded_sample_strip(top_wr, mon, true);
+        assert!(sy_top >= top_wr.bottom, "top dock sample must be below dock bottom");
+        assert_eq!(sh_top, 14);
+
+        let bot_wr = RECT {
+            left: 500,
+            top: -70,
+            right: 1400,
+            bottom: -10,
+        };
+        let (sy_bot, sh_bot) = compute_non_excluded_sample_strip(bot_wr, mon, false);
+        assert!(sy_bot >= mon.top && sy_bot + sh_bot <= bot_wr.top);
+    }
+
+    #[test]
+    fn backdrop_capture_rect_isolates_pill_with_open_drawer_and_preserves_wda_none_aspect() {
+        let mon = RECT { left: -1440, top: -200, right: 0, bottom: 700 };
+        // Bottom dock with Customizer open: window is 490px tall, pill is bottom 60px
+        let open_wr = RECT { left: -1100, top: 200, right: -340, bottom: 690 };
+        let (rx, ry, rw, rh) = compute_backdrop_capture_rect(open_wr, mon, 60, false, true);
+        assert_eq!((rx, ry, rw, rh), (-1100, 630, 760, 60));
+
+        // Top dock with Customizer open: pill is top 60px
+        let top_open_wr = RECT { left: -1100, top: -190, right: -340, bottom: 300 };
+        let (tx, ty, tw, th) = compute_backdrop_capture_rect(top_open_wr, mon, 60, true, true);
+        assert_eq!((tx, ty, tw, th), (-1100, -190, 760, 60));
+
+        // WDA_NONE bottom & top use 1:1 pill_h (60px) strip adjacent to wr, disjoint from wr
+        let (_, nby, _, nbh) = compute_backdrop_capture_rect(open_wr, mon, 60, false, false);
+        assert_eq!(nbh, 60);
+        assert!(nby + nbh <= open_wr.top && nby >= mon.top);
+
+        let (_, nty, _, nth) = compute_backdrop_capture_rect(top_open_wr, mon, 60, true, false);
+        assert_eq!(nth, 60);
+        assert!(nty >= top_open_wr.bottom && nty + nth <= mon.bottom);
+    }
+
+    #[test]
+    fn primary_monitor_origin_rect_is_valid_and_env_change_triggers_resync() {
+        let mon = get_primary_monitor_rect(HWND(std::ptr::null_mut()));
+        assert!(mon.right > mon.left && mon.bottom > mon.top);
+
+        let a = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let b = RECT { left: 0, top: 0, right: 1440, bottom: 900 };
+        assert!(!should_reposition_for_env_change(a, a, 1000, 1000, 101, 101));
+        assert!(should_reposition_for_env_change(a, b, 1000, 1000, 101, 101));
+        assert!(should_reposition_for_env_change(a, a, 1000, 1250, 101, 101));
+        assert!(should_reposition_for_env_change(a, a, 1000, 1000, 101, 202));
+        assert!(!should_reposition_dock("floating", true, a, a, 1000, 1000, 101, 101));
+        assert!(should_reposition_dock("appbar", false, a, a, 1000, 1000, 101, 101));
+    }
+
+    #[test]
+    fn clamp_work_area_handles_shrunk_display() {
+        let orig = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let shrunk = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 720,
+        };
+        let clamped = clamp_work_area_to_monitor(orig, shrunk);
+        assert_eq!(clamped.right, 1280);
+        assert_eq!(clamped.bottom, 720);
+    }
+
+    #[test]
+    fn non_blocking_restore_does_not_deadlock_when_mutex_held() {
+        let _w_guard = watchdog_state().lock().unwrap();
+        let _wa_guard = saved_work_area().lock().unwrap();
+        restore_work_area_inner(true);
+        stop_watchdog_inner(true);
+    }
 }
 
 static BACKDROP_WIDTH: AtomicI32 = AtomicI32::new(512);
@@ -1029,6 +1956,16 @@ fn fnv1a_64_hex(bytes: &[u8]) -> String {
     format!("{:016x}", hash)
 }
 
+pub fn get_backdrop_config() -> (i32, i32, i32, bool, bool) {
+    (
+        BACKDROP_WIDTH.load(Ordering::SeqCst),
+        BACKDROP_HEIGHT.load(Ordering::SeqCst),
+        DOCK_PILL_PHYS_H.load(Ordering::SeqCst),
+        DOCK_EDGE_IS_TOP.load(Ordering::SeqCst),
+        EXCLUDE_FROM_CAPTURE.load(Ordering::SeqCst),
+    )
+}
+
 pub fn capture_dock_backdrop(hwnd: HWND) -> Option<BackdropSample> {
     capture_dock_backdrop_sized(
         hwnd,
@@ -1041,7 +1978,7 @@ pub fn capture_dock_backdrop_sized(hwnd: HWND, dst_w: i32, dst_h: i32) -> Option
     #[cfg(debug_assertions)]
     if DEBUG_FREEZE_MODE.load(Ordering::SeqCst) {
         if let Ok(g) = debug_frozen_sample().lock() {
-            if let Some(ref s) = *g {
+            if let Some((ref s, _)) = *g {
                 return Some(s.clone());
             }
         }
@@ -1049,12 +1986,64 @@ pub fn capture_dock_backdrop_sized(hwnd: HWND, dst_w: i32, dst_h: i32) -> Option
     capture_dock_backdrop_raw_sized(hwnd, dst_w, dst_h).map(|(s, _)| s)
 }
 
+#[cfg(debug_assertions)]
 fn capture_dock_backdrop_raw(hwnd: HWND) -> Option<(BackdropSample, Vec<u8>)> {
     capture_dock_backdrop_raw_sized(
         hwnd,
         BACKDROP_WIDTH.load(Ordering::SeqCst),
         BACKDROP_HEIGHT.load(Ordering::SeqCst),
     )
+}
+
+#[cfg(test)]
+pub fn compute_non_excluded_sample_strip(wr: RECT, mon: RECT, is_top_edge: bool) -> (i32, i32) {
+    let strip_h = 14;
+    if is_top_edge || wr.top <= mon.top + 32 {
+        let sy = (wr.bottom + 2).min(mon.bottom - strip_h).max(mon.top);
+        (sy, strip_h)
+    } else {
+        let sy = (wr.top - (strip_h + 2)).max(mon.top);
+        (sy, strip_h)
+    }
+}
+
+/// Computes the exact desktop capture sub-rectangle (`x, y, width, height`) for the dock pill.
+/// - When `exclude_from_capture` is enabled (`WDA_EXCLUDEFROMCAPTURE`), isolates ONLY the pill's
+///   `dock_phys_h` region inside `wr`, preventing an open Customizer (`490px`) or Context Menu
+///   (`190px`) window from vertically squashing 8x desktop content into the 60px pill texture.
+/// - When `exclude_from_capture` is false (`WDA_NONE` OBS mode), samples a 1:1 `pill_h` band
+///   immediately adjacent to `wr` within monitor bounds instead of a 14px sliver stretched 3.4x.
+pub fn compute_backdrop_capture_rect(
+    wr: RECT,
+    mon: RECT,
+    dock_phys_h: i32,
+    is_top_edge: bool,
+    exclude_from_capture: bool,
+) -> (i32, i32, i32, i32) {
+    let wr_w = (wr.right - wr.left).max(1);
+    let wr_h = (wr.bottom - wr.top).max(1);
+    let pill_h = dock_phys_h.clamp(24, wr_h);
+    let top_anchored = is_top_edge || wr.top <= mon.top + 32;
+    if exclude_from_capture {
+        let pill_top = if top_anchored {
+            wr.top
+        } else {
+            (wr.bottom - pill_h).max(wr.top)
+        };
+        return (wr.left, pill_top, wr_w, pill_h);
+    }
+
+    if top_anchored {
+        let avail_below = (mon.bottom - wr.bottom - 2).max(14);
+        let sample_h = pill_h.min(avail_below);
+        let sy = (wr.bottom + 2).min(mon.bottom - sample_h).max(mon.top);
+        (wr.left, sy, wr_w, sample_h)
+    } else {
+        let avail_above = (wr.top - mon.top - 2).max(14);
+        let sample_h = pill_h.min(avail_above);
+        let sy = (wr.top - sample_h - 2).max(mon.top);
+        (wr.left, sy, wr_w, sample_h)
+    }
 }
 
 fn capture_dock_backdrop_raw_sized(hwnd: HWND, req_w: i32, req_h: i32) -> Option<(BackdropSample, Vec<u8>)> {
@@ -1109,23 +2098,19 @@ fn capture_dock_backdrop_raw_sized(hwnd: HWND, req_w: i32, req_h: i32) -> Option
             }
         };
 
-        // When visible to OBS/screen-recording (WDA_NONE), sample the 14px strip
-        // immediately above the dock to avoid self-capture feedback without hiding from OBS.
-        let sample_y = if EXCLUDE_FROM_CAPTURE.load(Ordering::SeqCst) {
-            wr.top
-        } else {
-            (wr.top - 16).max(0)
-        };
-        let sample_h = if EXCLUDE_FROM_CAPTURE.load(Ordering::SeqCst) {
-            src_h
-        } else {
-            14
-        };
+        let mon = get_primary_monitor_rect(hwnd);
+        let (sample_x, sample_y, sample_w, sample_h) = compute_backdrop_capture_rect(
+            wr,
+            mon,
+            DOCK_PILL_PHYS_H.load(Ordering::SeqCst),
+            DOCK_EDGE_IS_TOP.load(Ordering::SeqCst),
+            EXCLUDE_FROM_CAPTURE.load(Ordering::SeqCst),
+        );
 
         let old_bm = SelectObject(mem_dc, hbm);
         SetStretchBltMode(mem_dc, HALFTONE);
         let ok = StretchBlt(
-            mem_dc, 0, 0, dst_w, dst_h, screen_dc, wr.left, sample_y, src_w, sample_h, SRCCOPY,
+            mem_dc, 0, 0, dst_w, dst_h, screen_dc, sample_x, sample_y, sample_w, sample_h, SRCCOPY,
         )
         .as_bool();
 
@@ -1165,7 +2150,7 @@ fn capture_dock_backdrop_raw_sized(hwnd: HWND, req_w: i32, req_h: i32) -> Option
     }
 }
 
-pub fn unregister_appbar(hwnd: HWND) {
+pub fn unregister_appbar(hwnd: HWND) -> bool {
     if APPBAR_REGISTERED.swap(false, Ordering::SeqCst) {
         unsafe {
             let mut abd = APPBARDATA {
@@ -1175,7 +2160,9 @@ pub fn unregister_appbar(hwnd: HWND) {
             };
             SHAppBarMessage(ABM_REMOVE, &mut abd);
         }
+        return true;
     }
+    false
 }
 
 fn get_dpi_scale(hwnd: HWND) -> f64 {
@@ -1189,9 +2176,10 @@ fn get_dpi_scale(hwnd: HWND) -> f64 {
     }
 }
 
-pub fn get_primary_monitor_rect(hwnd: HWND) -> RECT {
+pub fn get_primary_monitor_rect(_hwnd: HWND) -> RECT {
     unsafe {
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+        // In Windows virtual coordinates, (0, 0) always belongs to the active OS primary display.
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -1208,7 +2196,179 @@ pub fn get_primary_monitor_rect(hwnd: HWND) -> RECT {
     }
 }
 
+pub fn should_reposition_for_env_change(
+    prev_mon: RECT,
+    cur_mon: RECT,
+    prev_scale_milli: i32,
+    cur_scale_milli: i32,
+    prev_tray: isize,
+    cur_tray: isize,
+) -> bool {
+    prev_mon.left != cur_mon.left
+        || prev_mon.top != cur_mon.top
+        || prev_mon.right != cur_mon.right
+        || prev_mon.bottom != cur_mon.bottom
+        || (prev_scale_milli - cur_scale_milli).abs() >= 20
+        || (prev_tray != 0 && cur_tray != 0 && prev_tray != cur_tray)
+}
+
+pub fn should_reposition_dock(
+    mode: &str,
+    appbar_registered: bool,
+    prev_mon: RECT,
+    cur_mon: RECT,
+    prev_scale_milli: i32,
+    cur_scale_milli: i32,
+    prev_tray: isize,
+    cur_tray: isize,
+) -> bool {
+    (mode.eq_ignore_ascii_case("appbar") && !appbar_registered)
+        || should_reposition_for_env_change(
+            prev_mon,
+            cur_mon,
+            prev_scale_milli,
+            cur_scale_milli,
+            prev_tray,
+            cur_tray,
+        )
+}
+
+pub fn needs_reposition_for_env_change(hwnd: HWND) -> bool {
+    if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
+        return false;
+    }
+    let mon = get_primary_monitor_rect(hwnd);
+    let scale_milli = (get_dpi_scale(hwnd) * 1000.0).round() as i32;
+    let cur_tray = unsafe {
+        FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
+            .map(|h| h.0 as isize)
+            .unwrap_or(0)
+    };
+    let layout = if let Ok(g) = last_layout().try_lock() {
+        g.clone()
+    } else {
+        None
+    };
+    let Some(l) = layout else {
+        return false;
+    };
+    should_reposition_dock(
+        &l.mode,
+        APPBAR_REGISTERED.load(Ordering::SeqCst),
+        l.last_mon,
+        mon,
+        l.last_scale_milli,
+        scale_milli,
+        l.last_tray_hwnd,
+        cur_tray,
+    )
+}
+
+/// Detects primary monitor switches, resolution/DPI shifts, or Explorer Shell_TrayWnd
+/// restarts and automatically re-anchors the dock + AppBar state cleanly.
+pub fn reposition_dock_if_display_changed(hwnd: HWND) -> bool {
+    if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
+        return false;
+    }
+    let Ok(_pos_guard) = position_lock().lock() else {
+        return false;
+    };
+    if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
+        return false;
+    }
+    let mon = get_primary_monitor_rect(hwnd);
+    let scale_milli = (get_dpi_scale(hwnd) * 1000.0).round() as i32;
+    let cur_tray = unsafe {
+        FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
+            .map(|h| h.0 as isize)
+            .unwrap_or(0)
+    };
+
+    let layout = if let Ok(g) = last_layout().lock() {
+        g.clone()
+    } else {
+        None
+    };
+    let Some(l) = layout else {
+        return false;
+    };
+    if !should_reposition_dock(
+        &l.mode,
+        APPBAR_REGISTERED.load(Ordering::SeqCst),
+        l.last_mon,
+        mon,
+        l.last_scale_milli,
+        scale_milli,
+        l.last_tray_hwnd,
+        cur_tray,
+    ) {
+        return false;
+    }
+
+    if l.last_tray_hwnd != 0 && cur_tray != 0 && l.last_tray_hwnd != cur_tray {
+        // Explorer restarted and cleared OS AppBar registrations + recreated Shell_TrayWnd.
+        APPBAR_REGISTERED.store(false, Ordering::SeqCst);
+        if NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst) && !SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst)
+        {
+            if let Ok(_op_guard) = taskbar_op_lock().try_lock() {
+                if NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst)
+                    && !SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst)
+                {
+                    if !l.mode.eq_ignore_ascii_case("appbar") {
+                        expand_work_area_to_fullscreen();
+                    }
+                    unsafe {
+                        let tray = HWND(cur_tray as *mut c_void);
+                        if is_window_responsive(tray) {
+                            let _ = ShowWindow(tray, SW_HIDE);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    position_dock_inner(
+        hwnd,
+        &l.mode,
+        &l.edge,
+        l.logical_width,
+        l.logical_height,
+        l.logical_dock_height,
+        l.logical_margin_bottom,
+    );
+    true
+}
+
 pub fn position_dock(
+    hwnd: HWND,
+    mode: &str,
+    edge: &str,
+    logical_width: i32,
+    logical_height: i32,
+    logical_dock_height: i32,
+    logical_margin_bottom: i32,
+) {
+    if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
+        return;
+    }
+    let Ok(_pos_guard) = position_lock().lock() else {
+        return;
+    };
+    if SHUTDOWN_IN_PROGRESS.load(Ordering::SeqCst) {
+        return;
+    }
+    position_dock_inner(
+        hwnd,
+        mode,
+        edge,
+        logical_width,
+        logical_height,
+        logical_dock_height,
+        logical_margin_bottom,
+    );
+}
+
+fn position_dock_inner(
     hwnd: HWND,
     mode: &str,
     edge: &str,
@@ -1226,17 +2386,21 @@ pub fn position_dock(
     let mon = get_primary_monitor_rect(hwnd);
     let mon_w = mon.right - mon.left;
     let is_top = edge.eq_ignore_ascii_case("top");
+    DOCK_EDGE_IS_TOP.store(is_top, Ordering::SeqCst);
+    DOCK_PILL_PHYS_H.store(phys_dock_h.max(24), Ordering::SeqCst);
 
     if mode.eq_ignore_ascii_case("appbar") {
         unsafe {
-            if !APPBAR_REGISTERED.swap(true, Ordering::SeqCst) {
+            let mut reg_ok = APPBAR_REGISTERED.load(Ordering::SeqCst);
+            if !reg_ok {
                 let mut abd = APPBARDATA {
                     cbSize: std::mem::size_of::<APPBARDATA>() as u32,
                     hWnd: hwnd,
                     uCallbackMessage: 0x8000 + 42,
                     ..Default::default()
                 };
-                SHAppBarMessage(ABM_NEW, &mut abd);
+                reg_ok = SHAppBarMessage(ABM_NEW, &mut abd) != 0;
+                APPBAR_REGISTERED.store(reg_ok, Ordering::SeqCst);
             }
             let mut abd = APPBARDATA {
                 cbSize: std::mem::size_of::<APPBARDATA>() as u32,
@@ -1250,9 +2414,13 @@ pub fn position_dock(
                 },
                 ..Default::default()
             };
-            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-            SHAppBarMessage(ABM_SETPOS, &mut abd);
-            let rw = abd.rc.right - abd.rc.left;
+            if reg_ok {
+                SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+                if SHAppBarMessage(ABM_SETPOS, &mut abd) == 0 {
+                    APPBAR_REGISTERED.store(false, Ordering::SeqCst);
+                }
+            }
+            let rw = (abd.rc.right - abd.rc.left).max(mon_w);
             let _ = SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -1264,7 +2432,10 @@ pub fn position_dock(
             );
         }
     } else {
-        unregister_appbar(hwnd);
+        let was_appbar = unregister_appbar(hwnd);
+        if was_appbar && NATIVE_TASKBAR_HIDDEN.load(Ordering::SeqCst) {
+            expand_work_area_to_fullscreen();
+        }
         let clamped_w = phys_w.clamp(280, mon_w);
         let x = mon.left + (mon_w - clamped_w) / 2;
         let y = if is_top {
@@ -1283,5 +2454,24 @@ pub fn position_dock(
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
+    }
+    crate::win32_windows::sync_outside_click_hook_bounds(hwnd);
+    let cur_tray = unsafe {
+        FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
+            .map(|h| h.0 as isize)
+            .unwrap_or(0)
+    };
+    if let Ok(mut g) = last_layout().lock() {
+        *g = Some(DockLayoutParams {
+            mode: mode.to_string(),
+            edge: edge.to_string(),
+            logical_width,
+            logical_height,
+            logical_dock_height,
+            logical_margin_bottom,
+            last_mon: mon,
+            last_scale_milli: (scale * 1000.0).round() as i32,
+            last_tray_hwnd: cur_tray,
+        });
     }
 }

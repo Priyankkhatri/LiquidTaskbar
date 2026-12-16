@@ -1,13 +1,15 @@
 import { useState } from "react";
 import { motion } from "framer-motion";
 import { Check, Copy, RotateCcw, X } from "lucide-react";
-import { BlurMode, DEFAULT_THEME, DockEdge, DockMode, GlassRendererMode, THEME_PRESETS, ThemeConfig } from "../types";
+import { BlurMode, DEFAULT_THEME, DockEdge, DockMode, GlassRendererMode, MotionProfile, THEME_PRESETS, ThemeConfig } from "../types";
+import { MOTION_PROFILES } from "../motion/MotionProfile";
 import { markUserBlurChoice } from "../utils/themeMigration";
 
 interface Props {
   theme: ThemeConfig;
   runAtStartup: boolean;
   captureUs: number | null;
+  reducedMotion?: boolean;
   rendererMode?: GlassRendererMode;
   onRendererModeChange?: (mode: GlassRendererMode) => void;
   onToggleStartup: (enable: boolean) => void;
@@ -19,6 +21,7 @@ export function CustomizerPanel({
   theme,
   runAtStartup,
   captureUs,
+  reducedMotion = false,
   rendererMode,
   onRendererModeChange,
   onToggleStartup,
@@ -55,7 +58,8 @@ export function CustomizerPanel({
             type="button"
             className="icon-close-btn"
             onClick={handleCopyTheme}
-            title="Copy Theme JSON"
+            data-tooltip="Copy Theme JSON"
+            aria-label="Copy Theme JSON"
           >
             {copied ? <Check size={13} /> : <Copy size={13} />}
           </button>
@@ -63,11 +67,12 @@ export function CustomizerPanel({
             type="button"
             className="icon-close-btn"
             onClick={() => onChange(DEFAULT_THEME)}
-            title="Reset to Defaults"
+            data-tooltip="Reset to Defaults"
+            aria-label="Reset to Defaults"
           >
             <RotateCcw size={13} />
           </button>
-          <button type="button" className="icon-close-btn" onClick={onClose} title="Close">
+          <button type="button" className="icon-close-btn" onClick={onClose} data-tooltip="Close" aria-label="Close">
             <X size={15} />
           </button>
         </div>
@@ -200,6 +205,26 @@ export function CustomizerPanel({
         </div>
 
         <div className="control-row">
+          <span>
+            Motion Profile{reducedMotion ? " (Reduced)" : ""}
+          </span>
+          <select
+            value={theme.motionProfile}
+            onChange={(e) => {
+              const next = e.target.value as MotionProfile;
+              onChange({
+                motionProfile: next,
+                magnification: MOTION_PROFILES[next].maxScale,
+              });
+            }}
+          >
+            <option value="subtle">Subtle (1.08x)</option>
+            <option value="balanced">Balanced (1.14x)</option>
+            <option value="expressive">Expressive (1.20x)</option>
+          </select>
+        </div>
+
+        <div className="control-row">
           <span>Blur Mode</span>
           <select
             value={theme.blurMode}
@@ -234,13 +259,15 @@ export function CustomizerPanel({
               type="color"
               value={theme.tintColor}
               onChange={(e) => onChange({ tintColor: e.target.value })}
-              title="Glass Tint"
+              data-tooltip="Glass Tint"
+              aria-label="Glass Tint"
             />
             <input
               type="color"
               value={theme.accentColor}
               onChange={(e) => onChange({ accentColor: e.target.value })}
-              title="Accent Glow"
+              data-tooltip="Accent Glow"
+              aria-label="Accent Glow"
             />
           </div>
         </div>
@@ -286,9 +313,9 @@ export function CustomizerPanel({
           <input
             type="range"
             min={1.0}
-            max={1.18}
+            max={1.22}
             step={0.01}
-            value={Math.min(1.18, theme.magnification)}
+            value={Math.min(1.22, theme.magnification)}
             onChange={(e) => onChange({ magnification: parseFloat(e.target.value) })}
           />
         </div>

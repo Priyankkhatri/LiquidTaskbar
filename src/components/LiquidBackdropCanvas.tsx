@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { parseBackdropBinaryPacket } from "../utils/backdropBinary";
+import { computeBackdropPollIntervalMs } from "../utils/backdropCadence";
 import { buildLensLut } from "../utils/lensLut";
 
 interface Props {
@@ -140,10 +141,28 @@ export function LiquidBackdropCanvas({
       };
     };
 
-    const pump = () => {
+    let timerId = 0;
+    let unchangedStreak = 0;
+
+    const scheduleNext = (delayMs: number) => {
       if (!mounted) return;
-      rafId = window.requestAnimationFrame(pump);
-      if (inFlight) return;
+      if (delayMs > 0) {
+        timerId = window.setTimeout(() => {
+          timerId = 0;
+          if (mounted) rafId = window.requestAnimationFrame(pump);
+        }, delayMs);
+      } else {
+        rafId = window.requestAnimationFrame(pump);
+      }
+    };
+
+    const pump = () => {
+      rafId = 0;
+      if (!mounted) return;
+      if (inFlight) {
+        scheduleNext(0);
+        return;
+      }
       inFlight = true;
 
       invoke<ArrayBuffer>("get_backdrop_binary", { lastSeq: lastSeqRef.current })
@@ -151,7 +170,10 @@ export function LiquidBackdropCanvas({
           inFlight = false;
           if (!mounted) return;
           const pkt = parseBackdropBinaryPacket(buf);
-          if (!pkt) return;
+          if (!pkt) {
+            scheduleNext(50);
+            return;
+          }
           callbacksRef.current.onSampleTiming?.(pkt.captureUs);
 
           if (!isLightRef.current && pkt.avgLuma > 0.62) {
@@ -163,6 +185,7 @@ export function LiquidBackdropCanvas({
           }
 
           if (pkt.rgba && pkt.seq !== lastSeqRef.current) {
+            unchangedStreak = 0;
             lastSeqRef.current = pkt.seq;
             lastPayloadRef.current = {
               rgba: pkt.rgba,
@@ -171,14 +194,19 @@ export function LiquidBackdropCanvas({
               seq: pkt.seq,
             };
             composite(pkt.rgba, pkt.width, pkt.height, pkt.seq);
-          } else if (lastPayloadRef.current) {
-            // If refractionStrength or dock size changed while backdrop was static, re-composite cached buffer
-            const p = lastPayloadRef.current;
-            composite(p.rgba, p.w, p.h, p.seq);
+          } else {
+            unchangedStreak = Math.min(unchangedStreak + 1, 1000);
+            if (lastPayloadRef.current) {
+              // If refractionStrength or dock size changed while backdrop was static, re-composite cached buffer
+              const p = lastPayloadRef.current;
+              composite(p.rgba, p.w, p.h, p.seq);
+            }
           }
+          scheduleNext(computeBackdropPollIntervalMs(unchangedStreak, false));
         })
         .catch(() => {
           inFlight = false;
+          scheduleNext(100);
         });
     };
 
@@ -186,6 +214,7 @@ export function LiquidBackdropCanvas({
     return () => {
       mounted = false;
       if (rafId) window.cancelAnimationFrame(rafId);
+      if (timerId) window.clearTimeout(timerId);
     };
   }, [active, refractionStrength, borderRadius]);
 

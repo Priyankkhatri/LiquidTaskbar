@@ -6,7 +6,7 @@ mod win32_system;
 mod win32_windows;
 
 use serde::Serialize;
-use tauri::{Emitter, Manager, RunEvent};
+use tauri::{Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, RECT};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -59,7 +59,7 @@ fn get_shell_diagnostics() -> win32_shell::ShellDiagnostics {
 
 #[tauri::command]
 fn configure_dock(
-    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     mode: String,
     edge: String,
     width: i32,
@@ -67,7 +67,8 @@ fn configure_dock(
     dock_height: Option<i32>,
     margin_bottom: i32,
 ) {
-    if let Some(hwnd) = get_main_hwnd(&app) {
+    if let Ok(h) = window.hwnd() {
+        let hwnd = HWND(h.0);
         win32_shell::position_dock(
             hwnd,
             &mode,
@@ -81,17 +82,15 @@ fn configure_dock(
 }
 
 #[tauri::command]
-fn set_dock_visible(app: tauri::AppHandle, visible: bool) {
-    if let Some(hwnd) = get_main_hwnd(&app) {
-        win32_shell::set_dock_visible(hwnd, visible);
+fn set_dock_visible(window: tauri::WebviewWindow, visible: bool) {
+    if let Ok(h) = window.hwnd() {
+        win32_shell::set_dock_visible(HWND(h.0), visible);
     }
 }
 
 #[tauri::command]
-async fn get_dock_environment(app: tauri::AppHandle) -> DockEnvironment {
-    let hwnd_raw = get_main_hwnd(&app)
-        .map(|h| h.0 as isize)
-        .unwrap_or(0);
+async fn get_dock_environment(window: tauri::WebviewWindow) -> DockEnvironment {
+    let hwnd_raw = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
     tauri::async_runtime::spawn_blocking(move || {
         let self_hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
         DockEnvironment {
@@ -152,6 +151,7 @@ async fn enumerate_app_windows(
 
 #[tauri::command]
 fn position_and_show_preview_window(
+    window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     rel_icon_center_x: f64,
     rel_dock_top: f64,
@@ -160,7 +160,12 @@ fn position_and_show_preview_window(
     height: i32,
     is_top_edge: bool,
 ) -> Option<[i32; 4]> {
-    let dock_hwnd = get_main_hwnd(&app).unwrap_or(HWND(std::ptr::null_mut()));
+    let dock_hwnd = window
+        .hwnd()
+        .ok()
+        .map(|h| HWND(h.0))
+        .or_else(|| get_main_hwnd(&app))
+        .unwrap_or(HWND(std::ptr::null_mut()));
     let preview_win = app.get_webview_window("preview")?;
     let preview_hwnd = preview_win.hwnd().ok().map(|h| HWND(h.0))?;
     let _ = preview_win.show();
@@ -280,11 +285,11 @@ fn media_control(action: String) {
 
 #[tauri::command]
 async fn get_backdrop_sample(
-    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     width: Option<u32>,
     height: Option<u32>,
 ) -> Option<win32_shell::BackdropSample> {
-    let hwnd_raw = get_main_hwnd(&app)?.0 as isize;
+    let hwnd_raw = window.hwnd().ok()?.0 as isize;
     tauri::async_runtime::spawn_blocking(move || {
         let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
         match (width, height) {
@@ -298,11 +303,15 @@ async fn get_backdrop_sample(
 }
 
 #[tauri::command]
-async fn get_backdrop_binary(app: tauri::AppHandle, last_seq: Option<u64>) -> tauri::ipc::Response {
-    let Some(hwnd) = get_main_hwnd(&app) else {
+async fn get_backdrop_binary(
+    window: tauri::WebviewWindow,
+    last_seq: Option<u64>,
+) -> tauri::ipc::Response {
+    let Ok(h) = window.hwnd() else {
         return tauri::ipc::Response::new(Vec::<u8>::new());
     };
-    let hwnd_raw = hwnd.0 as isize;
+    let hwnd = HWND(h.0);
+    let hwnd_raw = h.0 as isize;
     let seq_in = last_seq.unwrap_or(0);
     if let Some(pkt) = backdrop_capture::try_get_cached_binary_packet(hwnd, seq_in) {
         return tauri::ipc::Response::new(pkt);
@@ -329,6 +338,11 @@ fn set_backdrop_resolution(width: u32, height: u32) {
 fn set_exclude_from_capture(app: tauri::AppHandle, exclude: bool) {
     if let Some(hwnd) = get_main_hwnd(&app) {
         win32_shell::set_exclude_from_capture(hwnd, exclude);
+    }
+    for (_label, raw, _dev, is_primary) in win32_shell::list_registered_dock_hwnds() {
+        if !is_primary && raw != 0 {
+            win32_shell::sync_hwnd_capture_affinity(HWND(raw as *mut std::ffi::c_void), exclude);
+        }
     }
     if let Some(phwnd) = get_preview_hwnd(&app) {
         win32_shell::sync_hwnd_capture_affinity(phwnd, exclude);
@@ -364,7 +378,7 @@ async fn get_memory_metrics() -> win32_system::MemoryMetrics {
 
 #[tauri::command]
 fn show_dock_tooltip(
-    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     text: String,
     rel_x: f64,
     rel_top: f64,
@@ -374,7 +388,8 @@ fn show_dock_tooltip(
     let mut sx = 960;
     let mut dt = 1008;
     let mut db = 1070;
-    if let Some(hwnd) = get_main_hwnd(&app) {
+    if let Ok(h) = window.hwnd() {
+        let hwnd = HWND(h.0);
         unsafe {
             let mut wr = RECT::default();
             if GetWindowRect(hwnd, &mut wr).is_ok() {
@@ -436,6 +451,72 @@ fn report_frontend_error(
         return true;
     }
     false
+}
+
+fn reconcile_secondary_docks(app: &tauri::AppHandle) {
+    if win32_shell::is_shutdown_in_progress() {
+        return;
+    }
+    let monitors = win32_shell::list_monitors();
+    let active_sec_labels: Vec<String> = monitors
+        .iter()
+        .filter(|m| !m.is_primary)
+        .map(|m| m.dock_label.clone())
+        .collect();
+
+    // Clean up any secondary dock whose monitor was disconnected
+    for (label, raw, _dev, is_primary) in win32_shell::list_registered_dock_hwnds() {
+        if !is_primary && !active_sec_labels.contains(&label) {
+            let hwnd = HWND(raw as *mut std::ffi::c_void);
+            backdrop_capture::unregister_target(hwnd);
+            win32_shell::unregister_dock_instance(hwnd);
+            if let Some(w) = app.get_webview_window(&label) {
+                let _ = w.close();
+            }
+        }
+    }
+
+    // Create & initialize dock windows for newly connected secondary monitors
+    let exclude_cap = win32_shell::is_capture_excluded();
+    let native_hidden = win32_shell::is_native_taskbar_hidden();
+    for m in monitors {
+        if m.is_primary {
+            continue;
+        }
+        if app.get_webview_window(&m.dock_label).is_none() {
+            let url = format!("index.html?window=dock&monitor={}", m.dock_label);
+            let builder = WebviewWindowBuilder::new(app, &m.dock_label, WebviewUrl::App(url.into()))
+                .title("LiquidTaskbarSecondary")
+                .inner_size(900.0, 76.0)
+                .resizable(false)
+                .decorations(false)
+                .transparent(true)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .shadow(false)
+                .visible(false);
+            if let Ok(win) = builder.build() {
+                if let Ok(h) = win.hwnd() {
+                    let shwnd = HWND(h.0);
+                    win32_shell::apply_toolwindow_style(shwnd);
+                    win32_shell::sync_hwnd_capture_affinity(shwnd, exclude_cap);
+                    win32_shell::register_dock_instance(shwnd, &m.dock_label, &m.device_name, false);
+                    win32_shell::position_dock(shwnd, "floating", "bottom", 760, 62, 62, 10);
+                    // Only hide secondary native taskbar AFTER replacement dock is built & registered,
+                    // and only when watchdog-protected native hiding is active.
+                    if native_hidden {
+                        let mon_rect = RECT {
+                            left: m.left,
+                            top: m.top,
+                            right: m.left + m.width,
+                            bottom: m.top + m.height,
+                        };
+                        win32_shell::set_secondary_taskbar_visible_for_monitor(mon_rect, false);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn should_allow_multi_instance(args: &[String], is_debug: bool) -> bool {
@@ -519,6 +600,11 @@ pub fn run() {
                 win32_shell::install_taskbar_recovery_hooks(hwnd);
                 win32_shell::install_window_lifecycle_subclass(hwnd, app.handle().clone());
                 win32_shell::apply_toolwindow_style(hwnd);
+                if let Some(pri) = win32_shell::list_monitors().into_iter().find(|m| m.is_primary) {
+                    win32_shell::register_dock_instance(hwnd, "main", &pri.device_name, true);
+                } else {
+                    win32_shell::register_dock_instance(hwnd, "main", r"\\.\DISPLAY1", true);
+                }
                 if !win32_shell::set_native_taskbar_visible(false) {
                     let st = win32_shell::get_watchdog_status();
                     eprintln!(
@@ -528,44 +614,71 @@ pub fn run() {
                 }
                 win32_shell::start_tray_guard();
                 win32_windows::start_outside_click_hook(hwnd);
+                reconcile_secondary_docks(app.handle());
                 // Edge-triggered wake for hidden WebView2: Chromium throttles JS setInterval
                 // after ShowWindow(SW_HIDE) during fullscreen or auto-hide, so push an explicit
                 // refresh event whenever fullscreen exits or the cursor reaches the bottom edge.
                 let wake_handle = app.handle().clone();
                 let wake_hwnd_raw = hwnd.0 as isize;
                 std::thread::spawn(move || {
-                    let mut was_fs = false;
-                    let mut was_bottom = false;
+                    use std::collections::HashMap;
+                    let mut fs_by_hwnd: HashMap<isize, bool> = HashMap::new();
+                    let mut bottom_by_hwnd: HashMap<isize, bool> = HashMap::new();
                     let mut last_seq = win32_windows::poll_outside_interaction_seq(HWND(wake_hwnd_raw as *mut _));
+                    let mut last_mon_sig: Vec<(String, i32, i32, i32, i32, bool)> = Vec::new();
                     loop {
                         std::thread::sleep(std::time::Duration::from_millis(140));
                         if win32_shell::is_shutdown_in_progress() {
                             break;
                         }
-                        let wake_hwnd = HWND(wake_hwnd_raw as *mut _);
-                        let is_vis = unsafe { IsWindowVisible(wake_hwnd).as_bool() };
-                        if win32_shell::needs_reposition_for_env_change(wake_hwnd) {
-                            let h_dispatch = wake_handle.clone();
+                        let cur_mon_sig: Vec<(String, i32, i32, i32, i32, bool)> = win32_shell::list_monitors()
+                            .into_iter()
+                            .map(|m| (m.device_name, m.left, m.top, m.width, m.height, m.is_primary))
+                            .collect();
+                        if cur_mon_sig != last_mon_sig {
+                            last_mon_sig = cur_mon_sig;
+                            let h_rec = wake_handle.clone();
                             let _ = wake_handle.run_on_main_thread(move || {
-                                if !win32_shell::is_shutdown_in_progress()
-                                    && win32_shell::reposition_dock_if_display_changed(HWND(wake_hwnd_raw as *mut _))
-                                {
-                                    let _ = h_dispatch.emit("dock-env-refresh", ());
+                                if !win32_shell::is_shutdown_in_progress() {
+                                    reconcile_secondary_docks(&h_rec);
+                                    let _ = h_rec.emit("dock-env-refresh", ());
                                 }
                             });
                         }
-                        let now_fs = win32_windows::is_foreground_fullscreen(wake_hwnd);
-                        let now_bottom = win32_shell::is_cursor_at_bottom_edge(wake_hwnd);
-                        if !is_vis && ((was_fs && !now_fs) || (!was_bottom && now_bottom)) {
-                            let _ = wake_handle.emit("dock-env-refresh", ());
+
+                        let docks = win32_shell::list_registered_dock_hwnds();
+                        for (_label, raw, _dev, _is_pri) in docks {
+                            if raw == 0 {
+                                continue;
+                            }
+                            let dh = HWND(raw as *mut _);
+                            let is_vis = unsafe { IsWindowVisible(dh).as_bool() };
+                            if win32_shell::needs_reposition_for_env_change(dh) {
+                                let h_dispatch = wake_handle.clone();
+                                let _ = wake_handle.run_on_main_thread(move || {
+                                    if !win32_shell::is_shutdown_in_progress()
+                                        && win32_shell::reposition_dock_if_display_changed(HWND(raw as *mut _))
+                                    {
+                                        let _ = h_dispatch.emit("dock-env-refresh", ());
+                                    }
+                                });
+                            }
+                            let now_fs = win32_windows::is_foreground_fullscreen(dh);
+                            let now_bottom = win32_shell::is_cursor_at_bottom_edge(dh);
+                            let was_fs = fs_by_hwnd.insert(raw, now_fs).unwrap_or(false);
+                            let was_bottom = bottom_by_hwnd.insert(raw, now_bottom).unwrap_or(false);
+                            if !is_vis && ((was_fs && !now_fs) || (!was_bottom && now_bottom)) {
+                                let _ = wake_handle.emit("dock-env-refresh", ());
+                            }
                         }
+
+                        let wake_hwnd = HWND(wake_hwnd_raw as *mut _);
+                        let any_vis = unsafe { IsWindowVisible(wake_hwnd).as_bool() };
                         let cur_seq = win32_windows::poll_outside_interaction_seq(wake_hwnd);
-                        if is_vis && cur_seq != last_seq {
+                        if any_vis && cur_seq != last_seq {
                             last_seq = cur_seq;
                             let _ = wake_handle.emit("dock-outside-click", cur_seq);
                         }
-                        was_fs = now_fs;
-                        was_bottom = now_bottom;
                     }
                 });
                 #[cfg(debug_assertions)]

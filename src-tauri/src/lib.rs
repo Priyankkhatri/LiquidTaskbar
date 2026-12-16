@@ -1,3 +1,5 @@
+mod backdrop_capture;
+mod dwm_preview;
 mod utils;
 mod win32_shell;
 mod win32_system;
@@ -5,8 +7,10 @@ mod win32_windows;
 
 use serde::Serialize;
 use tauri::{Emitter, Manager, RunEvent};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+use windows::core::w;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, RECT};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -14,11 +18,22 @@ struct DockEnvironment {
     windows: Vec<win32_windows::OpenWindowInfo>,
     is_fullscreen: bool,
     cursor_at_bottom: bool,
+    outside_click_seq: u64,
+    native_taskbar_hidden: bool,
+    os_reduced_motion: bool,
+}
+
+fn get_window_hwnd(app: &tauri::AppHandle, label: &str) -> Option<HWND> {
+    let win = app.get_webview_window(label)?;
+    win.hwnd().ok().map(|h| HWND(h.0))
 }
 
 fn get_main_hwnd(app: &tauri::AppHandle) -> Option<HWND> {
-    let win = app.get_webview_window("main")?;
-    win.hwnd().ok().map(|h| HWND(h.0))
+    get_window_hwnd(app, "main")
+}
+
+fn get_preview_hwnd(app: &tauri::AppHandle) -> Option<HWND> {
+    get_window_hwnd(app, "preview")
 }
 
 #[tauri::command]
@@ -35,6 +50,11 @@ fn get_native_taskbar_hidden() -> bool {
 #[tauri::command]
 fn get_watchdog_status() -> win32_shell::WatchdogStatus {
     win32_shell::get_watchdog_status()
+}
+
+#[tauri::command]
+fn get_shell_diagnostics() -> win32_shell::ShellDiagnostics {
+    win32_shell::get_shell_diagnostics()
 }
 
 #[tauri::command]
@@ -68,13 +88,30 @@ fn set_dock_visible(app: tauri::AppHandle, visible: bool) {
 }
 
 #[tauri::command]
-fn get_dock_environment(app: tauri::AppHandle) -> DockEnvironment {
-    let self_hwnd = get_main_hwnd(&app).unwrap_or(HWND(std::ptr::null_mut()));
-    DockEnvironment {
-        windows: win32_windows::list_open_windows(self_hwnd),
-        is_fullscreen: win32_windows::is_foreground_fullscreen(self_hwnd),
-        cursor_at_bottom: win32_shell::is_cursor_at_bottom_edge(self_hwnd),
-    }
+async fn get_dock_environment(app: tauri::AppHandle) -> DockEnvironment {
+    let hwnd_raw = get_main_hwnd(&app)
+        .map(|h| h.0 as isize)
+        .unwrap_or(0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let self_hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        DockEnvironment {
+            windows: win32_windows::list_open_windows(self_hwnd),
+            is_fullscreen: win32_windows::is_foreground_fullscreen(self_hwnd),
+            cursor_at_bottom: win32_shell::is_cursor_at_bottom_edge(self_hwnd),
+            outside_click_seq: win32_windows::poll_outside_interaction_seq(self_hwnd),
+            native_taskbar_hidden: win32_shell::is_native_taskbar_hidden(),
+            os_reduced_motion: win32_windows::is_os_reduced_motion(),
+        }
+    })
+    .await
+    .unwrap_or(DockEnvironment {
+        windows: Vec::new(),
+        is_fullscreen: false,
+        cursor_at_bottom: false,
+        outside_click_seq: 0,
+        native_taskbar_hidden: win32_shell::is_native_taskbar_hidden(),
+        os_reduced_motion: false,
+    })
 }
 
 #[tauri::command]
@@ -93,6 +130,98 @@ fn minimize_window(hwnd: isize) {
 }
 
 #[tauri::command]
+async fn enumerate_app_windows(
+    app: tauri::AppHandle,
+    exe_path: String,
+    process_name: String,
+    hwnd: Option<isize>,
+) -> Vec<win32_windows::PreviewWindowInfo> {
+    let self_raw = get_main_hwnd(&app).map(|h| h.0 as isize).unwrap_or(0);
+    let target_hwnd = hwnd.unwrap_or(0);
+    tauri::async_runtime::spawn_blocking(move || {
+        win32_windows::list_app_windows(
+            HWND(self_raw as *mut std::ffi::c_void),
+            &exe_path,
+            &process_name,
+            target_hwnd,
+        )
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+fn position_and_show_preview_window(
+    app: tauri::AppHandle,
+    rel_icon_center_x: f64,
+    rel_dock_top: f64,
+    rel_dock_bottom: f64,
+    width: i32,
+    height: i32,
+    is_top_edge: bool,
+) -> Option<[i32; 4]> {
+    let dock_hwnd = get_main_hwnd(&app).unwrap_or(HWND(std::ptr::null_mut()));
+    let preview_win = app.get_webview_window("preview")?;
+    let preview_hwnd = preview_win.hwnd().ok().map(|h| HWND(h.0))?;
+    let _ = preview_win.show();
+    dwm_preview::position_preview_window(
+        dock_hwnd,
+        preview_hwnd,
+        rel_icon_center_x,
+        rel_dock_top,
+        rel_dock_bottom,
+        width,
+        height,
+        is_top_edge,
+    )
+    .map(|r| [r.left, r.top, r.right, r.bottom])
+}
+
+#[tauri::command]
+fn sync_dwm_preview_slots(
+    app: tauri::AppHandle,
+    slots: Vec<dwm_preview::PreviewSlotSpec>,
+    opacity_scale: Option<f64>,
+) {
+    let Some(preview_hwnd) = get_preview_hwnd(&app) else {
+        return;
+    };
+    dwm_preview::sync_preview_thumbnails(preview_hwnd, slots, opacity_scale.unwrap_or(1.0));
+}
+
+#[tauri::command]
+fn hide_window_previews(app: tauri::AppHandle) {
+    let preview_hwnd = get_preview_hwnd(&app).unwrap_or(HWND(std::ptr::null_mut()));
+    dwm_preview::hide_preview_host(preview_hwnd);
+    if let Some(pw) = app.get_webview_window("preview") {
+        let _ = pw.hide();
+    }
+}
+
+#[tauri::command]
+fn activate_preview_window(app: tauri::AppHandle, hwnd: isize) -> bool {
+    let ok = win32_windows::activate_preview_window(hwnd);
+    if ok {
+        let preview_hwnd = get_preview_hwnd(&app).unwrap_or(HWND(std::ptr::null_mut()));
+        dwm_preview::hide_preview_host(preview_hwnd);
+        if let Some(pw) = app.get_webview_window("preview") {
+            let _ = pw.hide();
+        }
+    }
+    ok
+}
+
+#[tauri::command]
+fn close_preview_window(hwnd: isize) -> bool {
+    win32_windows::close_window_checked(hwnd)
+}
+
+#[tauri::command]
+fn get_preview_diagnostics() -> dwm_preview::PreviewDiagnostics {
+    dwm_preview::get_preview_diagnostics()
+}
+
+#[tauri::command]
 fn open_ms_settings(page: String) {
     win32_system::open_ms_settings(&page);
 }
@@ -108,8 +237,10 @@ fn open_start_menu() {
 }
 
 #[tauri::command]
-fn get_system_status() -> win32_system::SystemStatus {
-    win32_system::get_system_status()
+async fn get_system_status() -> win32_system::SystemStatus {
+    tauri::async_runtime::spawn_blocking(win32_system::get_system_status)
+        .await
+        .unwrap_or_else(|_| win32_system::get_system_status())
 }
 
 #[tauri::command]
@@ -148,16 +279,45 @@ fn media_control(action: String) {
 }
 
 #[tauri::command]
-fn get_backdrop_sample(
+async fn get_backdrop_sample(
     app: tauri::AppHandle,
     width: Option<u32>,
     height: Option<u32>,
 ) -> Option<win32_shell::BackdropSample> {
-    let hwnd = get_main_hwnd(&app)?;
-    match (width, height) {
-        (Some(w), Some(h)) => win32_shell::capture_dock_backdrop_sized(hwnd, w as i32, h as i32),
-        _ => win32_shell::capture_dock_backdrop(hwnd),
+    let hwnd_raw = get_main_hwnd(&app)?.0 as isize;
+    tauri::async_runtime::spawn_blocking(move || {
+        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        match (width, height) {
+            (Some(w), Some(h)) => win32_shell::capture_dock_backdrop_sized(hwnd, w as i32, h as i32),
+            _ => win32_shell::capture_dock_backdrop(hwnd),
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
+async fn get_backdrop_binary(app: tauri::AppHandle, last_seq: Option<u64>) -> tauri::ipc::Response {
+    let Some(hwnd) = get_main_hwnd(&app) else {
+        return tauri::ipc::Response::new(Vec::<u8>::new());
+    };
+    let hwnd_raw = hwnd.0 as isize;
+    let seq_in = last_seq.unwrap_or(0);
+    if let Some(pkt) = backdrop_capture::try_get_cached_binary_packet(hwnd, seq_in) {
+        return tauri::ipc::Response::new(pkt);
     }
+    let pkt = tauri::async_runtime::spawn_blocking(move || {
+        backdrop_capture::get_backdrop_binary_packet(HWND(hwnd_raw as *mut std::ffi::c_void), seq_in)
+    })
+    .await
+    .unwrap_or_default();
+    tauri::ipc::Response::new(pkt)
+}
+
+#[tauri::command]
+fn get_backdrop_diag() -> (bool, String) {
+    backdrop_capture::get_capture_backend_diag()
 }
 
 #[tauri::command]
@@ -169,6 +329,9 @@ fn set_backdrop_resolution(width: u32, height: u32) {
 fn set_exclude_from_capture(app: tauri::AppHandle, exclude: bool) {
     if let Some(hwnd) = get_main_hwnd(&app) {
         win32_shell::set_exclude_from_capture(hwnd, exclude);
+    }
+    if let Some(phwnd) = get_preview_hwnd(&app) {
+        win32_shell::sync_hwnd_capture_affinity(phwnd, exclude);
     }
 }
 
@@ -193,8 +356,42 @@ fn get_monitors_info() -> Vec<win32_shell::MonitorSummary> {
 }
 
 #[tauri::command]
-fn get_memory_metrics() -> win32_system::MemoryMetrics {
-    win32_system::get_memory_metrics()
+async fn get_memory_metrics() -> win32_system::MemoryMetrics {
+    tauri::async_runtime::spawn_blocking(win32_system::get_memory_metrics)
+        .await
+        .unwrap_or_else(|_| win32_system::get_memory_metrics())
+}
+
+#[tauri::command]
+fn show_dock_tooltip(
+    app: tauri::AppHandle,
+    text: String,
+    rel_x: f64,
+    rel_top: f64,
+    rel_bottom: f64,
+    is_light: bool,
+) {
+    let mut sx = 960;
+    let mut dt = 1008;
+    let mut db = 1070;
+    if let Some(hwnd) = get_main_hwnd(&app) {
+        unsafe {
+            let mut wr = RECT::default();
+            if GetWindowRect(hwnd, &mut wr).is_ok() {
+                let win_w = (wr.right - wr.left).max(1) as f64;
+                let win_h = (wr.bottom - wr.top).max(1) as f64;
+                sx = wr.left + (rel_x.clamp(0.0, 1.0) * win_w).round() as i32;
+                dt = wr.top + (rel_top.clamp(0.0, 1.0) * win_h).round() as i32;
+                db = wr.top + (rel_bottom.clamp(0.0, 1.0) * win_h).round() as i32;
+            }
+        }
+    }
+    win32_windows::show_dock_tooltip(&text, sx, dt, db, is_light);
+}
+
+#[tauri::command]
+fn hide_dock_tooltip() {
+    win32_windows::hide_dock_tooltip();
 }
 
 #[tauri::command]
@@ -212,18 +409,45 @@ fn debug_write_qa_metrics(json: String) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let allow_multi = std::env::args().any(|a| a == "--allow-multi-instance");
+    let single_mutex = if !allow_multi {
+        unsafe {
+            let h = CreateMutexW(None, false, w!("Local\\LiquidTaskbarSingleInstanceMutex"));
+            if let Ok(handle) = h {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(handle);
+                    eprintln!("[LiquidTaskbar] Another instance is already running; exiting cleanly.");
+                    return;
+                }
+                Some(handle)
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     win32_shell::apply_process_error_mode_safeguard();
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             set_native_taskbar_hidden,
             get_native_taskbar_hidden,
             get_watchdog_status,
+            get_shell_diagnostics,
             configure_dock,
             set_dock_visible,
             get_dock_environment,
             activate_window,
             close_window,
             minimize_window,
+            enumerate_app_windows,
+            position_and_show_preview_window,
+            sync_dwm_preview_slots,
+            hide_window_previews,
+            activate_preview_window,
+            close_preview_window,
+            get_preview_diagnostics,
             open_ms_settings,
             launch_app,
             open_start_menu,
@@ -236,6 +460,8 @@ pub fn run() {
             show_desktop,
             media_control,
             get_backdrop_sample,
+            get_backdrop_binary,
+            get_backdrop_diag,
             set_backdrop_resolution,
             set_exclude_from_capture,
             adjust_volume,
@@ -243,9 +469,14 @@ pub fn run() {
             set_run_at_startup,
             get_monitors_info,
             get_memory_metrics,
+            show_dock_tooltip,
+            hide_dock_tooltip,
             debug_write_qa_metrics
         ])
         .setup(|app| {
+            if let Some(phwnd) = get_preview_hwnd(app.handle()) {
+                win32_shell::apply_toolwindow_style(phwnd);
+            }
             if let Some(hwnd) = get_main_hwnd(app.handle()) {
                 win32_shell::install_taskbar_recovery_hooks(hwnd);
                 win32_shell::apply_toolwindow_style(hwnd);
@@ -257,6 +488,7 @@ pub fn run() {
                     );
                 }
                 win32_shell::start_tray_guard();
+                win32_windows::start_outside_click_hook(hwnd);
                 // Edge-triggered wake for hidden WebView2: Chromium throttles JS setInterval
                 // after ShowWindow(SW_HIDE) during fullscreen or auto-hide, so push an explicit
                 // refresh event whenever fullscreen exits or the cursor reaches the bottom edge.
@@ -265,14 +497,33 @@ pub fn run() {
                 std::thread::spawn(move || {
                     let mut was_fs = false;
                     let mut was_bottom = false;
+                    let mut last_seq = win32_windows::poll_outside_interaction_seq(HWND(wake_hwnd_raw as *mut _));
                     loop {
-                        std::thread::sleep(std::time::Duration::from_millis(280));
+                        std::thread::sleep(std::time::Duration::from_millis(140));
+                        if win32_shell::is_shutdown_in_progress() {
+                            break;
+                        }
                         let wake_hwnd = HWND(wake_hwnd_raw as *mut _);
                         let is_vis = unsafe { IsWindowVisible(wake_hwnd).as_bool() };
+                        if win32_shell::needs_reposition_for_env_change(wake_hwnd) {
+                            let h_dispatch = wake_handle.clone();
+                            let _ = wake_handle.run_on_main_thread(move || {
+                                if !win32_shell::is_shutdown_in_progress()
+                                    && win32_shell::reposition_dock_if_display_changed(HWND(wake_hwnd_raw as *mut _))
+                                {
+                                    let _ = h_dispatch.emit("dock-env-refresh", ());
+                                }
+                            });
+                        }
                         let now_fs = win32_windows::is_foreground_fullscreen(wake_hwnd);
                         let now_bottom = win32_shell::is_cursor_at_bottom_edge(wake_hwnd);
                         if !is_vis && ((was_fs && !now_fs) || (!was_bottom && now_bottom)) {
                             let _ = wake_handle.emit("dock-env-refresh", ());
+                        }
+                        let cur_seq = win32_windows::poll_outside_interaction_seq(wake_hwnd);
+                        if is_vis && cur_seq != last_seq {
+                            last_seq = cur_seq;
+                            let _ = wake_handle.emit("dock-outside-click", cur_seq);
                         }
                         was_fs = now_fs;
                         was_bottom = now_bottom;
@@ -293,9 +544,30 @@ pub fn run() {
         .expect("error while building tauri application");
 
     let _restore_guard = win32_shell::TaskbarRestoreGuard;
-    app.run(|_app_handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::WindowEvent {
+            label,
+            event:
+                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed,
+            ..
+        } if label == "main" => {
+            dwm_preview::shutdown_preview_host();
+            win32_windows::stop_outside_click_hook();
             win32_shell::restore_shell_on_termination();
+            backdrop_capture::stop_worker();
+            app_handle.exit(0);
         }
+        RunEvent::Exit => {
+            dwm_preview::shutdown_preview_host();
+            win32_windows::stop_outside_click_hook();
+            win32_shell::restore_shell_on_termination();
+            backdrop_capture::stop_worker();
+        }
+        _ => {}
     });
+    if let Some(m) = single_mutex {
+        unsafe {
+            let _ = CloseHandle(m);
+        }
+    }
 }

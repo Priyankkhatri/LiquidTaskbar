@@ -17,6 +17,7 @@ import { useDockMotion } from "./motion/useDockMotion";
 import { usePreviewStateMachine } from "./motion/usePreviewStateMachine";
 import { BlurMode, DEFAULT_THEME, DockAppItem, GlassRendererMode, PinnedApp, ThemeConfig } from "./types";
 import { hexToRgb } from "./utils/color";
+import { areDockWindowsEqual, areMemoryMetricsEqual, areSystemStatusesEqual } from "./utils/stateDiff";
 import { migrateStoredTheme, sanitizePinnedApps } from "./utils/themeMigration";
 
 const STORAGE_KEY = "liquid_taskbar_theme_v7";
@@ -280,9 +281,9 @@ export default function App() {
       invoke<DockEnvironment>("get_dock_environment")
         .then((env) => {
           if (!active) return;
-          setOpenWindows(env.windows);
-          setIsFullscreen(env.isFullscreen);
-          setCursorAtBottom(env.cursorAtBottom);
+          setOpenWindows((prev) => (areDockWindowsEqual(prev, env.windows) ? prev : env.windows));
+          setIsFullscreen((prev) => (prev === env.isFullscreen ? prev : env.isFullscreen));
+          setCursorAtBottom((prev) => (prev === env.cursorAtBottom ? prev : env.cursorAtBottom));
           if (typeof env.outsideClickSeq === "number") {
             if (lastOutsideSeqRef.current !== null && env.outsideClickSeq !== lastOutsideSeqRef.current) {
               setCtxMenu(null);
@@ -291,10 +292,12 @@ export default function App() {
             lastOutsideSeqRef.current = env.outsideClickSeq;
           }
           if (typeof env.nativeTaskbarHidden === "boolean") {
-            setNativeTaskbarHidden(env.nativeTaskbarHidden);
+            const nextHidden = env.nativeTaskbarHidden;
+            setNativeTaskbarHidden((prev) => (prev === nextHidden ? prev : nextHidden));
           }
           if (typeof env.osReducedMotion === "boolean") {
-            setOsReducedMotion(env.osReducedMotion);
+            const nextRm = env.osReducedMotion;
+            setOsReducedMotion((prev) => (prev === nextRm ? prev : nextRm));
           }
           if (env.isFullscreen) {
             setCtxMenu(null);
@@ -308,12 +311,16 @@ export default function App() {
     const pollSystem = () => {
       invoke<SystemStatus>("get_system_status")
         .then((s) => {
-          if (active) setSys(s);
+          if (active) {
+            setSys((prev) => (areSystemStatusesEqual(prev, s) ? prev : s));
+          }
         })
         .catch(() => {});
       invoke<MemoryMetrics>("get_memory_metrics")
         .then((m) => {
-          if (active) setMem(m);
+          if (active) {
+            setMem((prev) => (areMemoryMetricsEqual(prev, m) ? prev : m));
+          }
         })
         .catch(() => {});
     };

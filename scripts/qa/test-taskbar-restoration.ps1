@@ -179,7 +179,10 @@ try {
   Capture-VirtualDesktop "$outDir\test1_after_normal_exit_both_displays.png"
   $t1Pri = $t1After.trays | Where-Object { $_.className -eq "Shell_TrayWnd" } | Select-Object -First 1
   $t1Sec = $t1After.trays | Where-Object { $_.className -eq "Shell_SecondaryTrayWnd" } | Select-Object -First 1
-  Write-Output ("TEST1_NORMAL_EXIT: exited=$t1Exited exitCode=$($t1.proc.ExitCode) priVis=$($t1Pri.visible) secVis=$($t1Sec.visible) wa=$($t1After.workArea) abm=$($t1After.abmState) orphans=$($t1After.liquidPids.Count + $t1After.watchdogPids.Count)")
+  Write-Output ("TEST1_NORMAL_EXIT: exited=$t1Exited exitCode=$($t1.proc.ExitCode) priVis=$($t1Pri.visible) secVis=$($t1Sec.visible) wa=$($t1After.workArea) secWork=$($t1Sec.monWork) abm=$($t1After.abmState) orphans=$($t1After.liquidPids.Count + $t1After.watchdogPids.Count)")
+  if (-not ($t1Exited -and $t1Pri.visible -and $t1Sec.visible)) {
+    throw "TEST1 failed: both primary and secondary native taskbars must be visible after normal exit"
+  }
 
   # === TEST 2: Forced Termination (TerminateProcess) ===
   $t2 = Start-AndWaitActive $pkgExe $pkgDir $true
@@ -200,7 +203,10 @@ try {
   Capture-VirtualDesktop "$outDir\test2_after_forced_term_both_displays.png"
   $t2Pri = $t2After.trays | Where-Object { $_.className -eq "Shell_TrayWnd" } | Select-Object -First 1
   $t2Sec = $t2After.trays | Where-Object { $_.className -eq "Shell_SecondaryTrayWnd" } | Select-Object -First 1
-  Write-Output ("TEST2_FORCED_TERM: killed=$killed recovered=$recOk elapsedMs=$recMs priVis=$($t2Pri.visible) secVis=$($t2Sec.visible) wa=$($t2After.workArea) abm=$($t2After.abmState) orphans=$($t2After.liquidPids.Count + $t2After.watchdogPids.Count)")
+  Write-Output ("TEST2_FORCED_TERM: killed=$killed recovered=$recOk elapsedMs=$recMs priVis=$($t2Pri.visible) secVis=$($t2Sec.visible) wa=$($t2After.workArea) secWork=$($t2Sec.monWork) abm=$($t2After.abmState) orphans=$($t2After.liquidPids.Count + $t2After.watchdogPids.Count)")
+  if (-not ($recOk -and $t2Pri.visible -and $t2Sec.visible)) {
+    throw "TEST2 failed: both primary and secondary native taskbars must be restored after forced termination"
+  }
 
   # === TEST 3: Primary / Secondary Consistency ===
   $t3 = Start-AndWaitActive $pkgExe $pkgDir $true
@@ -211,7 +217,16 @@ try {
   [void][ResQaWin]::PostMessage($t3.dock, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
   [void]$t3.proc.WaitForExit(6000)
   Start-Sleep -Milliseconds 400
-  Write-Output ("TEST3_CONSISTENCY: priActiveVis=$($t3Pri.visible) priMon=$($t3Pri.monitor) priHwnd=$($t3Pri.hwnd) secActiveVis=$($t3Sec.visible) secMon=$($t3Sec.monitor) secHwnd=$($t3Sec.hwnd) secWork=$($t3Sec.monWork)")
+  $t3After = Get-DiagSnapshot "test3_after_exit"
+  [void]$report.Add($t3After)
+  $t3SecAfter = $t3After.trays | Where-Object { $_.className -eq "Shell_SecondaryTrayWnd" } | Select-Object -First 1
+  Write-Output ("TEST3_CONSISTENCY: priActiveVis=$($t3Pri.visible) priMon=$($t3Pri.monitor) priHwnd=$($t3Pri.hwnd) secActiveVis=$($t3Sec.visible) secMon=$($t3Sec.monitor) secHwnd=$($t3Sec.hwnd) secWorkActive=$($t3Sec.monWork) secWorkRestored=$($t3SecAfter.monWork)")
+  if ($t3Pri.visible -or $t3Sec.visible) {
+    throw "TEST3 failed: both primary and secondary native taskbars should be hidden while Phase 4C dual docks are active"
+  }
+  if (-not $t3SecAfter.visible) {
+    throw "TEST3 failed: secondary native taskbar must be restored after exit"
+  }
 
   # === TEST 4: Watchdog Termination (Respawn) + Unavailable Safe Mode ===
   $t4 = Start-AndWaitActive $pkgExe $pkgDir $true

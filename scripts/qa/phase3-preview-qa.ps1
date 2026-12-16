@@ -214,10 +214,8 @@ public class QaDummyForm : Form {
   }
   $qaRed = Start-Process $dummyExe -ArgumentList '"QA Window Red" "#B91C1C"' -PassThru
   $qaBlue = Start-Process $dummyExe -ArgumentList '"QA Window Blue" "#1D4ED8"' -PassThru
-  Start-Sleep -Milliseconds 1300
   # Keep focus neutral so Z-order doesn't hide dock
   [void][P3Win]::SetCursorPos(960, 400)
-  Start-Sleep -Milliseconds 350
 
   function Get-LiveIcon($pattern) {
     $dr = New-Object P3Win+RECT; [void][P3Win]::GetWindowRect($dockHwnd, [ref]$dr)
@@ -226,11 +224,17 @@ public class QaDummyForm : Form {
     return @{ dock = $dr; icon = $hit; list = $list }
   }
 
-  # Find QA dummy app, Notepad & Cmd dock icons
-  $qaInfo = Get-LiveIcon "*QA Window*"
-  $dockRect = $qaInfo.dock
-  $qaTarget = $qaInfo.icon
-  $npCheck = Get-LiveIcon "*Notepad*"
+  # Wait up to 5000ms for QA Dummy & Notepad icons to be enumerated on the primary dock
+  $qaInfo = $null; $dockRect = $null; $qaTarget = $null; $npCheck = $null
+  $swWaitIcons = [System.Diagnostics.Stopwatch]::StartNew()
+  while ($swWaitIcons.ElapsedMilliseconds -lt 5000) {
+    $qaInfo = Get-LiveIcon "*QA Window*"
+    $dockRect = $qaInfo.dock
+    $qaTarget = $qaInfo.icon
+    $npCheck = Get-LiveIcon "*Notepad*"
+    if ($qaTarget -and $npCheck.icon) { break }
+    Start-Sleep -Milliseconds 200
+  }
   if (-not $qaTarget) { throw "Expected QA Dummy window on dock" }
   if (-not $npCheck.icon) { throw "Expected Notepad window enumerated on dock" }
 

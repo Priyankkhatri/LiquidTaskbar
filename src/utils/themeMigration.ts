@@ -1,7 +1,59 @@
-import { ThemeConfig } from "../types";
+import { PinnedApp, ThemeConfig } from "../types";
 
 export const ACRYLIC_MIGRATION_KEY = "liquid_taskbar_migrated_acrylic_v1";
 export const USER_BLUR_CHOICE_KEY = "liquid_taskbar_blur_user_set_v1";
+export const MOTION_MIGRATION_KEY = "liquid_taskbar_migrated_motion_v1";
+
+function clampNum(val: unknown, min: number, max: number, fallback: number): number {
+  return typeof val === "number" && Number.isFinite(val) ? Math.min(max, Math.max(min, val)) : fallback;
+}
+
+export function sanitizeThemeConfig(candidate: ThemeConfig, defaults: ThemeConfig): ThemeConfig {
+  return {
+    ...defaults,
+    ...candidate,
+    presetName: typeof candidate.presetName === "string" && candidate.presetName ? candidate.presetName : defaults.presetName,
+    dockMode: candidate.dockMode === "floating" || candidate.dockMode === "appbar" ? candidate.dockMode : defaults.dockMode,
+    dockEdge: candidate.dockEdge === "bottom" || candidate.dockEdge === "top" ? candidate.dockEdge : defaults.dockEdge,
+    blurMode:
+      candidate.blurMode === "none" || candidate.blurMode === "acrylic" || candidate.blurMode === "blur"
+        ? candidate.blurMode
+        : defaults.blurMode,
+    motionProfile:
+      candidate.motionProfile === "subtle" ||
+      candidate.motionProfile === "balanced" ||
+      candidate.motionProfile === "expressive"
+        ? candidate.motionProfile
+        : defaults.motionProfile,
+    dockHeight: clampNum(candidate.dockHeight, 44, 84, defaults.dockHeight),
+    marginBottom: clampNum(candidate.marginBottom, 0, 48, defaults.marginBottom),
+    cornerRadius: clampNum(candidate.cornerRadius, 0, 40, defaults.cornerRadius),
+    glassOpacity: clampNum(candidate.glassOpacity, 0, 0.9, defaults.glassOpacity),
+    borderOpacity: clampNum(candidate.borderOpacity, 0, 0.9, defaults.borderOpacity),
+    magnification: clampNum(candidate.magnification, 1.0, 1.25, defaults.magnification),
+    springStiffness: clampNum(candidate.springStiffness, 120, 900, defaults.springStiffness),
+    springDamping: clampNum(candidate.springDamping, 10, 90, defaults.springDamping),
+    refractionStrength: clampNum(candidate.refractionStrength, 0, 20, defaults.refractionStrength),
+  };
+}
+
+export function sanitizePinnedApps(raw: unknown): PinnedApp[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(
+      (item): item is Record<string, unknown> =>
+        typeof item === "object" &&
+        item !== null &&
+        typeof (item as Record<string, unknown>).processName === "string" &&
+        (item as Record<string, unknown>).processName !== "",
+    )
+    .map((item) => ({
+      processName: String(item.processName),
+      exePath: typeof item.exePath === "string" ? item.exePath : "",
+      title: typeof item.title === "string" ? item.title : String(item.processName),
+      iconDataUrl: typeof item.iconDataUrl === "string" ? item.iconDataUrl : undefined,
+    }));
+}
 
 export interface MigrationInput {
   saved: Partial<ThemeConfig> | null;
@@ -25,10 +77,10 @@ export function resolveMigratedTheme(
   input: MigrationInput,
 ): { theme: ThemeConfig; markMigrated: boolean } {
   if (!input.saved) {
-    return { theme: { ...defaults }, markMigrated: !input.alreadyMigrated };
+    return { theme: sanitizeThemeConfig(defaults, defaults), markMigrated: !input.alreadyMigrated };
   }
 
-  const merged: ThemeConfig = { ...defaults, ...input.saved };
+  const merged: ThemeConfig = sanitizeThemeConfig({ ...defaults, ...input.saved } as ThemeConfig, defaults);
   if (input.alreadyMigrated || input.userExplicitlySetBlur) {
     return { theme: merged, markMigrated: false };
   }
@@ -56,7 +108,22 @@ export function migrateStoredTheme(merged: ThemeConfig, rawSaved: Partial<ThemeC
     if (res.markMigrated) {
       localStorage.setItem(ACRYLIC_MIGRATION_KEY, "1");
     }
-    return res.theme;
+
+    let finalTheme = res.theme;
+    const alreadyMigratedMotion = localStorage.getItem(MOTION_MIGRATION_KEY) === "1";
+    if (!alreadyMigratedMotion) {
+      if (rawSaved && rawSaved.motionProfile === undefined) {
+        const legacyDefaultMag =
+          rawSaved.magnification === undefined || Math.abs(rawSaved.magnification - 1.16) < 0.005;
+        finalTheme = {
+          ...finalTheme,
+          motionProfile: "expressive",
+          magnification: legacyDefaultMag ? 1.2 : finalTheme.magnification,
+        };
+      }
+      localStorage.setItem(MOTION_MIGRATION_KEY, "1");
+    }
+    return finalTheme;
   } catch {
     return merged;
   }

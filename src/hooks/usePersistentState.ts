@@ -1,5 +1,9 @@
 import { useEffect, useState } from "react";
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
 export function usePersistentState<T>(
   key: string,
   fallback: T,
@@ -11,12 +15,21 @@ export function usePersistentState<T>(
       if (!saved) {
         return migrate ? migrate(fallback, null) : fallback;
       }
-      const parsed = JSON.parse(saved);
-      const merged =
-        typeof fallback === "object" && fallback !== null && !Array.isArray(fallback)
-          ? { ...fallback, ...parsed }
-          : parsed;
-      return migrate ? migrate(merged as T, parsed as Partial<T>) : (merged as T);
+      const parsed: unknown = JSON.parse(saved);
+      if (Array.isArray(fallback)) {
+        if (!Array.isArray(parsed)) {
+          return migrate ? migrate(fallback, null) : fallback;
+        }
+        return migrate ? migrate(parsed as T, parsed as unknown as Partial<T>) : (parsed as T);
+      }
+      if (isPlainObject(fallback)) {
+        if (!isPlainObject(parsed)) {
+          return migrate ? migrate(fallback, null) : fallback;
+        }
+        const merged = { ...fallback, ...parsed } as T;
+        return migrate ? migrate(merged, parsed as Partial<T>) : merged;
+      }
+      return parsed === null || parsed === undefined ? fallback : (parsed as T);
     } catch {
       return fallback;
     }

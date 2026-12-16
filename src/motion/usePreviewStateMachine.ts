@@ -95,6 +95,9 @@ export function usePreviewStateMachine({
     onWindowClosed,
   };
 
+  const firstHoverMarkedRef = useRef(false);
+  const prewarmedRef = useRef(false);
+
   const clearTimers = useCallback(() => {
     if (openTimerRef.current !== null) {
       window.clearTimeout(openTimerRef.current);
@@ -131,6 +134,10 @@ export function usePreviewStateMachine({
 
   const executeOpenOrRefresh = useCallback(
     async (anchor: PreviewHoverAnchor, seq: number) => {
+      if (!firstHoverMarkedRef.current) {
+        firstHoverMarkedRef.current = true;
+        invoke("mark_preview_stage", { stage: "dwell_complete" }).catch(() => {});
+      }
       try {
         const wins = await invoke<PreviewWindowInfo[]>("enumerate_app_windows", {
           exePath: anchor.item.exePath || "",
@@ -152,19 +159,6 @@ export function usePreviewStateMachine({
         activeWindowsRef.current = liveWins;
         const size = computePreviewPanelSize(liveWins.length);
 
-        await invoke("position_and_show_preview_window", {
-          relIconCenterX: anchor.relIconCenterX,
-          relDockTop: anchor.relDockTop,
-          relDockBottom: anchor.relDockBottom,
-          width: size.width,
-          height: size.height,
-          isTopEdge: optsRef.current.isTopEdge,
-        });
-        if (seq !== requestSeqRef.current) {
-          invoke("hide_window_previews").catch(() => {});
-          return;
-        }
-
         setStatus("open");
         const payload = {
           open: true,
@@ -178,10 +172,25 @@ export function usePreviewStateMachine({
           isLightBackdrop: optsRef.current.isLightBackdrop,
           isTopEdge: optsRef.current.isTopEdge,
         };
-        await Promise.all([
-          invoke("cache_preview_session", { payload }).catch(() => {}),
-          emitTo("preview", "preview-render", payload),
-        ]);
+        // Cache BEFORE position_and_show_preview_window so a newly lazy-created PreviewWindowApp
+        // always finds the active session on mount via get_latest_preview_session().
+        await invoke("cache_preview_session", { payload }).catch(() => {});
+        if (seq !== requestSeqRef.current) return;
+
+        await invoke("position_and_show_preview_window", {
+          relIconCenterX: anchor.relIconCenterX,
+          relDockTop: anchor.relDockTop,
+          relDockBottom: anchor.relDockBottom,
+          width: size.width,
+          height: size.height,
+          isTopEdge: optsRef.current.isTopEdge,
+        });
+        if (seq !== requestSeqRef.current) {
+          invoke("hide_window_previews").catch(() => {});
+          return;
+        }
+
+        await emitTo("preview", "preview-render", payload);
       } catch {
         if (seq === requestSeqRef.current) {
           dismissNow();
@@ -223,6 +232,13 @@ export function usePreviewStateMachine({
           ? SWITCH_APP_DEBOUNCE_MS
           : HOVER_ACTIVATION_DELAY_MS;
       if (statusRef.current === "idle") {
+        if (!firstHoverMarkedRef.current) {
+          invoke("mark_preview_stage", { stage: "hover_eligible" }).catch(() => {});
+        }
+        if (!prewarmedRef.current) {
+          prewarmedRef.current = true;
+          invoke("prewarm_preview_window").catch(() => {});
+        }
         setStatus("pending_open");
       }
 

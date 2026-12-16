@@ -5,6 +5,7 @@ import { LiquidGlassRenderer, RenderFrameTimings } from "../graphics/LiquidGlass
 import type { ShaderHoverState } from "../motion/AnimationController";
 import { BlurMode, ThemeConfig } from "../types";
 import { parseBackdropBinaryPacket } from "../utils/backdropBinary";
+import { computeBackdropPollIntervalMs } from "../utils/backdropCadence";
 
 export interface BackdropSample {
   width: number;
@@ -302,22 +303,40 @@ export function LiquidGlassSurface({
     pointerNormX,
   ]);
 
-  // Vsync-paced (requestAnimationFrame) binary backdrop acquisition with latest-frame-wins semantics
+  // Vsync-paced (requestAnimationFrame) binary backdrop acquisition with adaptive idle backoff
   useEffect(() => {
     if (!active || forceInitFailure) return;
     let mounted = true;
     let inFlight = false;
     let rafId = 0;
+    let timerId = 0;
+    let unchangedStreak = 0;
+
+    const scheduleNext = (delayMs: number) => {
+      if (!mounted) return;
+      if (delayMs > 0) {
+        timerId = window.setTimeout(() => {
+          timerId = 0;
+          if (mounted) rafId = window.requestAnimationFrame(pump);
+        }, delayMs);
+      } else {
+        rafId = window.requestAnimationFrame(pump);
+      }
+    };
 
     const pump = () => {
+      rafId = 0;
       if (!mounted) return;
-      rafId = window.requestAnimationFrame(pump);
 
       if (inFlight) {
         if (import.meta.env.DEV) perfStatsRef.current.inFlightSkips += 1;
+        scheduleNext(0);
         return;
       }
-      if (!rendererRef.current || rendererRef.current.contextLost) return;
+      if (!rendererRef.current || rendererRef.current.contextLost) {
+        scheduleNext(100);
+        return;
+      }
 
       inFlight = true;
       if (import.meta.env.DEV) perfStatsRef.current.ticks += 1;
@@ -327,7 +346,10 @@ export function LiquidGlassSurface({
           inFlight = false;
           if (!mounted) return;
           const pkt = parseBackdropBinaryPacket(buf);
-          if (!pkt) return;
+          if (!pkt) {
+            scheduleNext(50);
+            return;
+          }
           const tRes = performance.now();
           callbacksRef.current.onSampleTiming?.(pkt.captureUs);
 
@@ -341,6 +363,7 @@ export function LiquidGlassSurface({
 
           const changed = pkt.rgba !== null && pkt.seq !== lastSeqRef.current;
           if (changed && pkt.rgba) {
+            unchangedStreak = 0;
             lastSeqRef.current = pkt.seq;
             latestSampleRef.current = {
               rgba: pkt.rgba,
@@ -352,6 +375,7 @@ export function LiquidGlassSurface({
             drawLatest();
             if (import.meta.env.DEV) perfStatsRef.current.changedFrames += 1;
           } else {
+            unchangedStreak = Math.min(unchangedStreak + 1, 1000);
             if (latestSampleRef.current) {
               latestSampleRef.current.captureUs = pkt.captureUs;
             }
@@ -403,9 +427,14 @@ export function LiquidGlassSurface({
             });
             if (ps.recent.length > 400) ps.recent.shift();
           }
+
+          const pointerActive =
+            (callbacksRef.current.getShaderHoverState?.()?.intensity ?? 0) > 0.02;
+          scheduleNext(computeBackdropPollIntervalMs(unchangedStreak, pointerActive));
         })
         .catch(() => {
           inFlight = false;
+          scheduleNext(100);
         });
     };
 
@@ -413,6 +442,7 @@ export function LiquidGlassSurface({
     return () => {
       mounted = false;
       if (rafId) window.cancelAnimationFrame(rafId);
+      if (timerId) window.clearTimeout(timerId);
     };
   }, [active, forceInitFailure]);
 

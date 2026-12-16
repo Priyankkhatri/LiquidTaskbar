@@ -217,8 +217,14 @@ public class QaDummyForm : Form {
 
   function Get-LiveIcon($pattern) {
     $dr = New-Object P3Win+RECT; [void][P3Win]::GetWindowRect($dockHwnd, [ref]$dr)
-    $list = Invoke-CdpTab 9248 "http://localhost:1420/" 'JSON.stringify(Array.from(document.querySelectorAll(".dock-icon-btn")).map(b => { const r = b.getBoundingClientRect(); return { aria: b.getAttribute("aria-label") || "", id: b.getAttribute("data-item-id"), x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) }; }))' | ConvertFrom-Json
+    $list = Invoke-CdpTab 9248 "http://localhost:1420/" '(() => { const btns = Array.from(document.querySelectorAll(".dock-icon-btn")); const out = btns.map(b => { let r = b.getBoundingClientRect(); return { aria: b.getAttribute("aria-label") || "", id: b.getAttribute("data-item-id"), x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) }; }); return JSON.stringify(out); })()' | ConvertFrom-Json
     $hit = $list | Where-Object { $_.aria -like $pattern } | Select-Object -First 1
+    if ($hit -and ($hit.x -lt 20 -or $hit.x -gt (($dr.Right - $dr.Left) - 20))) {
+      $null = Invoke-CdpTab 9248 "http://localhost:1420/" ("(() => { const b = Array.from(document.querySelectorAll('.dock-icon-btn')).find(el => (el.getAttribute('data-item-id')||'') === " + ($hit.id | ConvertTo-Json) + "); if (b) b.scrollIntoView({ inline: 'center', block: 'nearest' }); })()")
+      Start-Sleep -Milliseconds 60
+      $list = Invoke-CdpTab 9248 "http://localhost:1420/" 'JSON.stringify(Array.from(document.querySelectorAll(".dock-icon-btn")).map(b => { const r = b.getBoundingClientRect(); return { aria: b.getAttribute("aria-label") || "", id: b.getAttribute("data-item-id"), x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) }; }))' | ConvertFrom-Json
+      $hit = $list | Where-Object { $_.aria -like $pattern } | Select-Object -First 1
+    }
     return @{ dock = $dr; icon = $hit; list = $list }
   }
 

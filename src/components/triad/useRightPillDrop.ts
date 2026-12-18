@@ -44,7 +44,7 @@ export function useRightPillDrop({
   pinnedRef.current = pinned;
   const pointerInsideRef = useRef(false);
 
-  const stateRef = useRef<RightPillDropState>("collapsed");
+  const stateRef = useRef<RightPillDropState>(pinned ? "expanded" : "collapsed");
   stateRef.current = dropState;
   const reducedRef = useRef(reducedMotion);
   reducedRef.current = reducedMotion;
@@ -159,7 +159,9 @@ export function useRightPillDrop({
   const beginExpand = useCallback(() => {
     clearTimers();
     if (stateRef.current === "expanded") return;
-    setDropState(reducedRef.current ? "expanded" : "expanding");
+    const next: RightPillDropState = reducedRef.current ? "expanded" : "expanding";
+    stateRef.current = next;
+    setDropState(next);
     startLoop(1);
   }, [clearTimers, startLoop]);
 
@@ -167,12 +169,15 @@ export function useRightPillDrop({
     clearTimers();
     if (pinnedRef.current || popoverOpenRef.current) return;
     if (stateRef.current === "collapsed" || stateRef.current === "hover-intent") {
+      stateRef.current = "collapsed";
       setDropState("collapsed");
       setContentVisible(false);
       return;
     }
     setContentVisible(false);
-    setDropState(reducedRef.current ? "collapsed" : "collapsing");
+    const next: RightPillDropState = reducedRef.current ? "collapsed" : "collapsing";
+    stateRef.current = next;
+    setDropState(next);
     startLoop(0);
   }, [clearTimers, startLoop]);
 
@@ -181,12 +186,15 @@ export function useRightPillDrop({
     closePopoverRef.current();
     if (pinnedRef.current) return;
     if (stateRef.current === "collapsed" || stateRef.current === "hover-intent") {
+      stateRef.current = "collapsed";
       setDropState("collapsed");
       setContentVisible(false);
       return;
     }
     setContentVisible(false);
-    setDropState(reducedRef.current ? "collapsed" : "collapsing");
+    const next: RightPillDropState = reducedRef.current ? "collapsed" : "collapsing";
+    stateRef.current = next;
+    setDropState(next);
     startLoop(0);
   }, [clearTimers, startLoop]);
 
@@ -203,6 +211,7 @@ export function useRightPillDrop({
       return;
     }
     if (st === "collapsed") {
+      stateRef.current = "hover-intent";
       setDropState("hover-intent");
       intentTimerRef.current = window.setTimeout(() => {
         intentTimerRef.current = null;
@@ -221,6 +230,7 @@ export function useRightPillDrop({
     }
     const st = stateRef.current;
     if (st === "hover-intent") {
+      stateRef.current = "collapsed";
       setDropState("collapsed");
       return;
     }

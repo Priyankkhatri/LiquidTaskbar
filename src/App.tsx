@@ -12,6 +12,14 @@ import { LiquidGlassFilter } from "./components/LiquidGlassFilter";
 import { getWebglLifecycleSnapshot, LiquidGlassSurface, WebglSurfaceStats } from "./components/LiquidGlassSurface";
 import { MediaControls } from "./components/MediaControls";
 import { MemoryMetrics, SystemStatus, SystemTrayCluster } from "./components/SystemTrayCluster";
+import { TriadLeftPill } from "./components/triad/TriadLeftPill";
+import { TriadRightPill } from "./components/triad/TriadRightPill";
+import { buildTriadWebglCapsules, computeTriadGeometry, TRIAD_LAYOUT_TOKENS } from "./components/triad/triadGeometry";
+import { TriadPillMode, TriadRightPopoverKind } from "./components/triad/triadTypes";
+import { useLeftPillDrop } from "./components/triad/useLeftPillDrop";
+import { useRightPillDrop } from "./components/triad/useRightPillDrop";
+import { useTriadState } from "./components/triad/useTriadState";
+import { useTriadWeather } from "./components/triad/useTriadWeather";
 import { usePersistentState } from "./hooks/usePersistentState";
 import { useDockMotion } from "./motion/useDockMotion";
 import { usePreviewStateMachine } from "./motion/usePreviewStateMachine";
@@ -94,6 +102,16 @@ export default function App() {
   const [qaForceShowDock, setQaForceShowDock] = useState<boolean | null>(null);
   const [osReducedMotion, setOsReducedMotion] = useState(false);
   const [qaForceReducedMotion, setQaForceReducedMotion] = useState<boolean | null>(null);
+  const [monitorLogicalWidth, setMonitorLogicalWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? Math.max(320, window.screen?.width || 1920) : 1920,
+  );
+  const triad = useTriadState();
+  const [rightPopover, setRightPopover] = useState<TriadRightPopoverKind>(null);
+  const [weatherPopoverOpen, setWeatherPopoverOpen] = useState(false);
+  const leftDropRef = useRef<{ forceCollapse: () => void } | null>(null);
+  const rightDropRef = useRef<{ forceCollapse: () => void } | null>(null);
+  const weather = useTriadWeather(theme.weatherEnabled, theme.weatherLocation, !IS_SECONDARY_DOCK);
+  const interactionRef = useRef<{ dismiss: (reason: "escape" | "outside" | "blur" | "fullscreen") => void } | null>(null);
   const lastMetricWriteRef = useRef(0);
 
   const effectiveRenderer: GlassRendererMode =
@@ -258,14 +276,12 @@ export default function App() {
 
   useEffect(() => {
     const onBlur = () => {
-      setCtxMenu(null);
-      dismissTooltip();
+      interactionRef.current?.dismiss("blur");
       onDockPointerLeave();
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        setCtxMenu(null);
-        setCustomizerOpen(false);
+        interactionRef.current?.dismiss("escape");
       }
     };
     window.addEventListener("blur", onBlur);
@@ -289,7 +305,7 @@ export default function App() {
           setCursorAtBottom((prev) => (prev === env.cursorAtBottom ? prev : env.cursorAtBottom));
           if (typeof env.outsideClickSeq === "number") {
             if (lastOutsideSeqRef.current !== null && env.outsideClickSeq !== lastOutsideSeqRef.current) {
-              setCtxMenu(null);
+              interactionRef.current?.dismiss("outside");
               dismissPreviewRef.current?.();
             }
             lastOutsideSeqRef.current = env.outsideClickSeq;
@@ -303,8 +319,7 @@ export default function App() {
             setOsReducedMotion((prev) => (prev === nextRm ? prev : nextRm));
           }
           if (env.isFullscreen) {
-            setCtxMenu(null);
-            dismissTooltip();
+            interactionRef.current?.dismiss("fullscreen");
             dismissPreviewRef.current?.();
           }
         })
@@ -336,17 +351,33 @@ export default function App() {
       setOpenWindows((prev) => (areDockWindowsEqual(prev, ev.payload) ? prev : ev.payload));
     });
     const unlistenWakePromise = listen("dock-env-refresh", () => {
-      if (active) pollEnv(true);
+      if (active) {
+        pollEnv(true);
+        invoke<[number, number]>("get_monitor_logical_size")
+          .then((sz) => {
+            if (active && Array.isArray(sz) && sz[0] >= 320) {
+              setMonitorLogicalWidth(sz[0]);
+            }
+          })
+          .catch(() => {});
+      }
     });
+    invoke<[number, number]>("get_monitor_logical_size")
+      .then((sz) => {
+        if (active && Array.isArray(sz) && sz[0] >= 320) {
+          setMonitorLogicalWidth(sz[0]);
+        }
+      })
+      .catch(() => {});
     const unlistenOutsidePromise = listen("dock-outside-click", () => {
       if (active) {
-        setCtxMenu(null);
+        interactionRef.current?.dismiss("outside");
         dismissPreviewRef.current?.();
       }
     });
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        setCtxMenu(null);
+        interactionRef.current?.dismiss("escape");
         dismissPreviewRef.current?.();
       }
     };
@@ -458,6 +489,7 @@ export default function App() {
   );
 
   const {
+    originItemId: previewOriginItemId,
     onHoverAppIcon,
     onLeaveAppIcon,
     dismissPreview,
@@ -467,6 +499,13 @@ export default function App() {
     reducedMotion,
     isLightBackdrop,
     isTopEdge: theme.dockEdge === "top",
+    theme: {
+      refractionStrength: theme.refractionStrength,
+      glassOpacity: theme.glassOpacity,
+      cornerRadius: theme.cornerRadius,
+      dockMode: theme.dockMode,
+      blurMode: theme.blurMode,
+    },
     blocked: customizerOpen || Boolean(ctxMenu) || !shouldShowDock || (theme.hideOnFullscreen && isFullscreen),
     onPreviewOpening: dismissTooltip,
     onWindowClosed: () => {
@@ -553,8 +592,14 @@ export default function App() {
     const statsSpace = theme.showSystemStats ? 58 : 0;
     const clockDelta = (!theme.use24HourClock ? 18 : 0) + (!theme.showDate ? -22 : 0);
     const traySpace = (sys.hasBattery ? 305 : 245) + clockDelta;
-    const base = appSpace + mediaSpace + taskViewSpace + statsSpace + traySpace + 92;
-    return customizerOpen ? Math.max(base, 640) : base;
+    const raw = appSpace + mediaSpace + taskViewSpace + statsSpace + traySpace + 92;
+    const base = customizerOpen ? Math.max(raw, 640) : raw;
+    if (theme.dockMode === "appbar") return base;
+    const anyPinned = theme.leftPillPinned || theme.rightPillPinned;
+    const minSideWidth = anyPinned && monitorLogicalWidth >= 1100 ? 160 : TRIAD_LAYOUT_TOKENS.leftCollapsedWidth;
+    const sideReserve = 2 * (TRIAD_LAYOUT_TOKENS.edgeMargin + TRIAD_LAYOUT_TOKENS.gap + minSideWidth);
+    const maxCenter = Math.max(280, monitorLogicalWidth - sideReserve);
+    return Math.min(base, maxCenter);
   }, [
     apps.length,
     theme.dockHeight,
@@ -563,21 +608,128 @@ export default function App() {
     theme.showSystemStats,
     theme.use24HourClock,
     theme.showDate,
+    theme.dockMode,
+    theme.leftPillPinned,
+    theme.rightPillPinned,
     sys.hasBattery,
     customizerOpen,
+    monitorLogicalWidth,
   ]);
+
+  const leftDrop = useLeftPillDrop({
+    pinned: theme.leftPillPinned,
+    reducedMotion,
+    popoverOpen: weatherPopoverOpen,
+    onFrameRedraw: () => pointerRedrawRef.current?.(),
+    onForceClosePopover: () => setWeatherPopoverOpen(false),
+  });
+  leftDropRef.current = leftDrop;
+  const effectiveLeftMode: TriadPillMode =
+    triad.leftMode === "hidden" ? "hidden" : leftDrop.isExpandedLayout ? "expanded" : "collapsed";
+
+  const rightDrop = useRightPillDrop({
+    pinned: theme.rightPillPinned,
+    reducedMotion,
+    popoverOpen: rightPopover !== null,
+    onFrameRedraw: () => pointerRedrawRef.current?.(),
+    onForceClosePopover: () => setRightPopover(null),
+  });
+  rightDropRef.current = rightDrop;
+  const effectiveRightMode: TriadPillMode =
+    triad.rightMode === "hidden" ? "hidden" : rightDrop.isExpandedLayout ? "expanded" : "collapsed";
+
+  interactionRef.current = {
+    dismiss: (reason) => {
+      dismissTooltip();
+      if (reason === "escape") {
+        if (ctxMenu || customizerOpen) {
+          setCtxMenu(null);
+          setCustomizerOpen(false);
+          return;
+        }
+        if (rightPopover !== null || weatherPopoverOpen) {
+          setRightPopover(null);
+          setWeatherPopoverOpen(false);
+          return;
+        }
+        leftDrop.forceCollapse();
+        rightDrop.forceCollapse();
+        return;
+      }
+      setCtxMenu(null);
+      if (reason === "fullscreen") {
+        setCustomizerOpen(false);
+      }
+      setRightPopover(null);
+      setWeatherPopoverOpen(false);
+      leftDrop.forceCollapse();
+      rightDrop.forceCollapse();
+    },
+  };
+
+  const anyTriadPopover =
+    (rightPopover !== null && effectiveRightMode === "expanded") ||
+    (weatherPopoverOpen && effectiveLeftMode === "expanded" && theme.weatherEnabled);
 
   const windowHeight = customizerOpen
     ? theme.dockHeight + 464
     : ctxMenu
       ? theme.dockHeight + 172
-      : theme.dockHeight;
+      : anyTriadPopover
+        ? theme.dockHeight + 132
+        : theme.dockHeight;
+
+  const triadGeometry = useMemo(
+    () =>
+      computeTriadGeometry({
+        monitorLogicalWidth,
+        centerWidth: dockWidth,
+        dockHeight: theme.dockHeight,
+        cornerRadius: theme.cornerRadius,
+        isAppBar: theme.dockMode === "appbar",
+        leftExpandedWidth: theme.weatherEnabled ? 340 : 296,
+        leftMode: effectiveLeftMode,
+        rightMode: effectiveRightMode,
+      }),
+    [
+      monitorLogicalWidth,
+      dockWidth,
+      theme.dockHeight,
+      theme.cornerRadius,
+      theme.dockMode,
+      theme.weatherEnabled,
+      effectiveLeftMode,
+      effectiveRightMode,
+    ],
+  );
+
+  const triadCapsules = useMemo(
+    () => buildTriadWebglCapsules(triadGeometry, 0),
+    [triadGeometry],
+  );
+
+  const getDynamicTriadCapsules = useCallback(() => {
+    const base = triadCapsules;
+    const out = base.slice();
+    let idx = 0;
+    if (triadGeometry.left.visible) {
+      const dynLeft = leftDrop.getDynamicLeftCapsule(triadGeometry.left);
+      if (dynLeft) out[idx] = dynLeft;
+      idx += 1;
+    }
+    idx += 1; // Center Pill
+    if (triadGeometry.right.visible && idx < out.length) {
+      const dynRight = rightDrop.getDynamicRightCapsule(triadGeometry.right);
+      if (dynRight) out[idx] = dynRight;
+    }
+    return out;
+  }, [triadCapsules, triadGeometry.left, triadGeometry.right, leftDrop, rightDrop]);
 
   useEffect(() => {
     invoke("configure_dock", {
       mode: theme.dockMode,
       edge: theme.dockEdge,
-      width: dockWidth,
+      width: triadGeometry.windowWidth,
       height: windowHeight,
       dockHeight: theme.dockHeight,
       marginBottom: nativeTaskbarHidden ? theme.marginBottom : theme.marginBottom + 54,
@@ -588,9 +740,117 @@ export default function App() {
     theme.dockHeight,
     theme.marginBottom,
     nativeTaskbarHidden,
-    dockWidth,
+    triadGeometry.windowWidth,
     windowHeight,
   ]);
+
+  useEffect(() => {
+    if (!shouldShowDock) {
+      invoke("set_triad_hit_rects", { rects: [] }).catch(() => {});
+      return;
+    }
+    const pillY = theme.dockEdge === "top" ? 0 : windowHeight - theme.dockHeight;
+    const rects: Array<[number, number, number, number]> = [];
+    if (triadGeometry.left.visible) {
+      rects.push([
+        triadGeometry.left.x,
+        pillY,
+        triadGeometry.left.x + triadGeometry.left.width,
+        pillY + theme.dockHeight,
+      ]);
+    }
+    rects.push([
+      triadGeometry.center.x,
+      pillY,
+      triadGeometry.center.x + triadGeometry.center.width,
+      pillY + theme.dockHeight,
+    ]);
+    if (triadGeometry.right.visible) {
+      rects.push([
+        triadGeometry.right.x,
+        pillY,
+        triadGeometry.right.x + triadGeometry.right.width,
+        pillY + theme.dockHeight,
+      ]);
+    }
+    if (customizerOpen || ctxMenu) {
+      rects.push([0, 0, triadGeometry.windowWidth, windowHeight]);
+    } else {
+      if (rightPopover && effectiveRightMode === "expanded" && triadGeometry.right.visible) {
+        const popW = 216;
+        const minL = Math.max(4, triadGeometry.right.x);
+        const maxL = Math.max(minL, triadGeometry.windowWidth - popW - 4);
+        const popLeft = Math.min(maxL, Math.max(minL, triadGeometry.right.x + triadGeometry.right.width - popW));
+        rects.push([popLeft, 0, popLeft + popW, windowHeight]);
+      }
+      if (weatherPopoverOpen && effectiveLeftMode === "expanded" && theme.weatherEnabled && triadGeometry.left.visible) {
+        const popW = 216;
+        const minL = Math.max(4, triadGeometry.left.x);
+        const maxL = Math.max(minL, Math.min(triadGeometry.windowWidth - popW - 4, triadGeometry.left.x + triadGeometry.left.width - popW));
+        const popLeft = Math.min(maxL, Math.max(minL, triadGeometry.left.x + triadGeometry.left.width - popW));
+        rects.push([popLeft, 0, popLeft + popW, windowHeight]);
+      }
+    }
+    invoke("set_triad_hit_rects", { rects }).catch(() => {});
+  }, [shouldShowDock, triadGeometry, windowHeight, theme.dockHeight, theme.dockEdge, theme.weatherEnabled, customizerOpen, ctxMenu, rightPopover, effectiveRightMode, weatherPopoverOpen, effectiveLeftMode]);
+
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    (window as unknown as Record<string, unknown>).__LIQUID_TRIAD_QA__ = {
+      getState: () => ({
+        leftMode: effectiveLeftMode,
+        leftPinned: theme.leftPillPinned,
+        leftDropState: leftDrop.dropState,
+        leftProgress: leftDrop.getProgress(),
+        leftContentVisible: leftDrop.contentVisible,
+        weatherPopoverOpen,
+        weather,
+        rightMode: effectiveRightMode,
+        rightPinned: theme.rightPillPinned,
+        rightDropState: rightDrop.dropState,
+        rightProgress: rightDrop.getProgress(),
+        contentVisible: rightDrop.contentVisible,
+        rightPopover,
+        monitorLogicalWidth,
+        geometry: triadGeometry,
+      }),
+      setLeftPinned: (p: boolean) => updateTheme({ leftPillPinned: p }),
+      setRightPinned: (p: boolean) => updateTheme({ rightPillPinned: p }),
+      setLeftMode: (mode: TriadPillMode) => {
+        if (mode === "expanded") {
+          leftDrop.beginExpand();
+        } else if (mode === "collapsed") {
+          leftDrop.forceCollapse();
+        } else {
+          triad.setLeftMode(mode);
+        }
+      },
+      setWeatherPopover: (open: boolean) => setWeatherPopoverOpen(open),
+      setRightMode: (mode: TriadPillMode) => {
+        if (mode === "expanded") {
+          rightDrop.beginExpand();
+        } else if (mode === "collapsed") {
+          rightDrop.forceCollapse();
+        } else {
+          triad.setRightMode(mode);
+        }
+      },
+      setRightPopover: (kind: TriadRightPopoverKind) => setRightPopover(kind),
+      toggleLeft: () => {
+        if (leftDrop.isExpandedLayout) leftDrop.forceCollapse();
+        else leftDrop.beginExpand();
+      },
+      toggleRight: () => {
+        if (rightDrop.isExpandedLayout) rightDrop.forceCollapse();
+        else rightDrop.beginExpand();
+      },
+      getSystemStatus: () => invoke("get_triad_system_status"),
+      getMediaSession: () => invoke("get_media_session"),
+    };
+    return () => {
+      delete (window as unknown as Record<string, unknown>).__LIQUID_TRIAD_QA__;
+    };
+  }, [triad, leftDrop, rightDrop, effectiveLeftMode, effectiveRightMode, theme.leftPillPinned, theme.rightPillPinned, weatherPopoverOpen, weather, rightPopover, monitorLogicalWidth, triadGeometry]);
 
   useEffect(() => {
     if (!didMountTaskbarSyncRef.current) {
@@ -738,6 +998,7 @@ export default function App() {
             captureUs={customizerOpen ? captureUs : null}
             reducedMotion={reducedMotion}
             rendererMode={effectiveRenderer}
+            weather={weather}
             onRendererModeChange={(m) => {
               setWebglFallback(false);
               setWebglContextLost(false);
@@ -758,7 +1019,7 @@ export default function App() {
         {ctxMenu && (
           <DockContextMenu
             item={ctxMenu.item}
-            left={Math.max(12, Math.min(ctxMenu.x - 75, dockWidth - 170))}
+            left={triadGeometry.center.x + Math.max(12, Math.min(ctxMenu.x - triadGeometry.center.x - 75, dockWidth - 170))}
             anchorOffset={theme.dockHeight + 10}
             isTopEdge={theme.dockEdge === "top"}
             onTogglePin={togglePin}
@@ -767,109 +1028,154 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      <motion.div
-        className={`liquid-dock ${isLightBackdrop ? "is-light-backdrop" : ""} ${effectiveRenderer === "webgl" ? "is-webgl-surface" : ""}`}
+      <div
+        className="triad-stage"
         style={{
-          width: theme.dockMode === "appbar" || !customizerOpen ? "100%" : undefined,
+          width: triadGeometry.windowWidth,
           height: theme.dockHeight,
-          borderRadius: theme.dockMode === "appbar" ? 0 : theme.cornerRadius,
-          backgroundColor:
-            effectiveRenderer === "webgl"
-              ? "transparent"
-              : `rgba(${tintRgb}, ${theme.glassOpacity})`,
-          borderColor:
-            effectiveRenderer === "webgl"
-              ? "transparent"
-              : isLightBackdrop
-                ? "rgba(15, 23, 42, 0.14)"
-                : `rgba(255, 255, 255, ${theme.borderOpacity})`,
-          ["--spot-x" as string]: "50%",
-        }}
-        initial={{ opacity: 0, y: 18, scale: 0.96 }}
-        animate={{
-          opacity: shouldShowDock ? 1 : 0,
-          y: shouldShowDock ? 0 : theme.dockEdge === "top" ? -(theme.dockHeight + 20) : theme.dockHeight + 20,
-          scale: shouldShowDock ? 1 : 0.94,
-        }}
-        onMouseEnter={() => setIsHoveringDock(true)}
-        onMouseMove={(e) => {
-          const el = e.currentTarget;
-          const rect = el.getBoundingClientRect();
-          if (rect.width > 0) {
-            const pct = ((e.clientX - rect.left) / rect.width) * 100;
-            el.style.setProperty("--spot-x", `${pct}%`);
-            const normX = (pct - 50) / 50;
-            pointerNormXRef.current = normX;
-            onDockPointerMove(e.clientX, normX);
-          }
-        }}
-        onMouseLeave={() => {
-          onDockPointerLeave();
-          setIsHoveringDock(false);
-        }}
-        transition={{
-          type: "spring",
-          stiffness: theme.springStiffness,
-          damping: theme.springDamping,
         }}
       >
-        {rendererMode === "webgl" && !webglFallback && (
-          <LiquidGlassSurface
-            active={shouldShowDock}
-            theme={theme}
-            pointerNormXRef={pointerNormXRef}
-            getShaderHoverState={getShaderHoverState}
-            onRegisterPointerRedraw={(fn) => {
-              pointerRedrawRef.current = fn;
-            }}
-            veilAlphaOverride={import.meta.env.DEV ? qaVeilOverride : null}
-            blurModeOverride={import.meta.env.DEV ? qaBlurOverride : null}
-            contextLostHidden={webglContextLost}
-            forceInitFailure={import.meta.env.DEV ? qaForceInitFail : false}
-            isLightBackdrop={isLightBackdrop}
-            onLumaFlip={handleLumaFlip}
-            onSampleTiming={customizerOpen ? handleSampleTiming : undefined}
-            onRenderStats={import.meta.env.DEV ? handleRenderStats : undefined}
-            onContextLost={handleWebglContextLost}
-            onContextRestored={handleWebglContextRestored}
-            onFallback={handleWebglFallback}
-          />
-        )}
-        {effectiveRenderer === "canvas" && (
-          <LiquidBackdropCanvas
-            active={shouldShowDock}
-            refractionStrength={theme.refractionStrength}
-            glassOpacity={theme.glassOpacity}
-            borderRadius={theme.dockMode === "appbar" ? 0 : theme.cornerRadius}
-            isLightBackdrop={isLightBackdrop}
-            onLumaFlip={handleLumaFlip}
-            onSampleTiming={customizerOpen ? handleSampleTiming : undefined}
-          />
-        )}
-
-        {effectiveRenderer === "canvas" && theme.refractionStrength > 0 && (
-          <div
-            className="liquid-refract-layer"
-            style={{
-              borderRadius: theme.dockMode === "appbar" ? 0 : theme.cornerRadius,
-              filter: "url(#liquid-glass-refract)",
-            }}
-          />
-        )}
-
-        {effectiveRenderer === "canvas" && (
-          <>
-            <div
-              className="liquid-gloss-arc"
-              style={{ borderRadius: theme.dockMode === "appbar" ? 0 : theme.cornerRadius }}
+        <div
+          className="triad-glass-backdrop"
+          style={{
+            opacity: shouldShowDock ? 1 : 0,
+            transition: "opacity 160ms ease-out",
+          }}
+        >
+          {rendererMode === "webgl" && !webglFallback && (
+            <LiquidGlassSurface
+              active={shouldShowDock}
+              theme={theme}
+              capsules={triadCapsules}
+              getDynamicCapsules={getDynamicTriadCapsules}
+              pointerNormXRef={pointerNormXRef}
+              getShaderHoverState={getShaderHoverState}
+              onRegisterPointerRedraw={(fn) => {
+                pointerRedrawRef.current = fn;
+              }}
+              veilAlphaOverride={import.meta.env.DEV ? qaVeilOverride : null}
+              blurModeOverride={import.meta.env.DEV ? qaBlurOverride : null}
+              contextLostHidden={webglContextLost}
+              forceInitFailure={import.meta.env.DEV ? qaForceInitFail : false}
+              isLightBackdrop={isLightBackdrop}
+              onLumaFlip={handleLumaFlip}
+              onSampleTiming={customizerOpen ? handleSampleTiming : undefined}
+              onRenderStats={import.meta.env.DEV ? handleRenderStats : undefined}
+              onContextLost={handleWebglContextLost}
+              onContextRestored={handleWebglContextRestored}
+              onFallback={handleWebglFallback}
             />
-
-            <div
-              className="liquid-specular-sheen"
-              style={{ borderRadius: theme.dockMode === "appbar" ? 0 : theme.cornerRadius }}
+          )}
+          {effectiveRenderer === "canvas" && (
+            <LiquidBackdropCanvas
+              active={shouldShowDock}
+              refractionStrength={theme.refractionStrength}
+              glassOpacity={theme.glassOpacity}
+              borderRadius={theme.dockMode === "appbar" ? 0 : theme.cornerRadius}
+              isLightBackdrop={isLightBackdrop}
+              capsules={triadCapsules}
+              getDynamicCapsules={getDynamicTriadCapsules}
+              onLumaFlip={handleLumaFlip}
+              onSampleTiming={customizerOpen ? handleSampleTiming : undefined}
             />
-          </>
-        )}
+          )}
+        </div>
+
+        <TriadLeftPill
+          bounds={triadGeometry.left}
+          windowWidth={triadGeometry.windowWidth}
+          mode={effectiveLeftMode}
+          pinned={theme.leftPillPinned}
+          contentVisible={leftDrop.contentVisible}
+          reducedMotion={reducedMotion}
+          isLightBackdrop={isLightBackdrop}
+          isTopEdge={theme.dockEdge === "top"}
+          weather={weather}
+          weatherPopoverOpen={weatherPopoverOpen}
+          onWeatherPopoverChange={setWeatherPopoverOpen}
+          pillElRef={leftDrop.pillElRef}
+          onSyncBounds={leftDrop.syncBounds}
+          onPointerEnter={leftDrop.onPointerEnter}
+          onPointerLeave={leftDrop.onPointerLeave}
+          onToggleExpand={() => {
+            if (leftDrop.isExpandedLayout) leftDrop.forceCollapse();
+            else leftDrop.beginExpand();
+          }}
+          onTogglePin={() => updateTheme({ leftPillPinned: !theme.leftPillPinned })}
+        />
+
+        <motion.div
+          className={`liquid-dock ${isLightBackdrop ? "is-light-backdrop" : ""} ${effectiveRenderer === "webgl" ? "is-webgl-surface" : ""}`}
+          style={{
+            position: "absolute",
+            top: 0,
+            left: triadGeometry.center.x,
+            width: triadGeometry.center.width,
+            height: theme.dockHeight,
+            borderRadius: theme.dockMode === "appbar" ? 0 : theme.cornerRadius,
+            backgroundColor:
+              effectiveRenderer === "webgl"
+                ? "transparent"
+                : `rgba(${tintRgb}, ${theme.glassOpacity})`,
+            borderColor:
+              effectiveRenderer === "webgl"
+                ? "transparent"
+                : isLightBackdrop
+                  ? "rgba(15, 23, 42, 0.14)"
+                  : `rgba(255, 255, 255, ${theme.borderOpacity})`,
+            ["--spot-x" as string]: "50%",
+          }}
+          initial={{ opacity: 0, y: 18, scale: 0.96 }}
+          animate={{
+            opacity: shouldShowDock ? 1 : 0,
+            y: shouldShowDock ? 0 : theme.dockEdge === "top" ? -(theme.dockHeight + 20) : theme.dockHeight + 20,
+            scale: shouldShowDock ? 1 : 0.94,
+          }}
+          onMouseEnter={() => setIsHoveringDock(true)}
+          onMouseMove={(e) => {
+            const el = e.currentTarget;
+            const rect = el.getBoundingClientRect();
+            if (rect.width > 0) {
+              const pct = ((e.clientX - rect.left) / rect.width) * 100;
+              el.style.setProperty("--spot-x", `${pct}%`);
+              const normX = (pct - 50) / 50;
+              pointerNormXRef.current = normX;
+              onDockPointerMove(e.clientX, normX);
+            }
+          }}
+          onMouseLeave={() => {
+            onDockPointerLeave();
+            setIsHoveringDock(false);
+          }}
+          transition={{
+            type: "spring",
+            stiffness: theme.springStiffness,
+            damping: theme.springDamping,
+          }}
+        >
+          {effectiveRenderer === "canvas" && theme.refractionStrength > 0 && (
+            <div
+              className="liquid-refract-layer"
+              style={{
+                borderRadius: theme.dockMode === "appbar" ? 0 : theme.cornerRadius,
+                filter: "url(#liquid-glass-refract)",
+              }}
+            />
+          )}
+
+          {effectiveRenderer === "canvas" && (
+            <>
+              <div
+                className="liquid-gloss-arc"
+                style={{ borderRadius: theme.dockMode === "appbar" ? 0 : theme.cornerRadius }}
+              />
+
+              <div
+                className="liquid-specular-sheen"
+                style={{ borderRadius: theme.dockMode === "appbar" ? 0 : theme.cornerRadius }}
+              />
+            </>
+          )}
 
         <motion.button
           type="button"
@@ -912,6 +1218,7 @@ export default function App() {
                 theme={dockItemTheme}
                 indicatorTransition={motionPresets.indicatorTransition}
                 reducedMotion={reducedMotion}
+                isPreviewOrigin={previewOriginItemId === item.id}
                 registerIcon={registerIcon}
                 onClick={handleAppClick}
                 onContextMenu={handleItemContextMenu}
@@ -967,6 +1274,31 @@ export default function App() {
           />
         </div>
       </motion.div>
+
+        <TriadRightPill
+          bounds={triadGeometry.right}
+          windowWidth={triadGeometry.windowWidth}
+          mode={effectiveRightMode}
+          pinned={theme.rightPillPinned}
+          contentVisible={rightDrop.contentVisible}
+          reducedMotion={reducedMotion}
+          isLightBackdrop={isLightBackdrop}
+          use24HourClock={theme.use24HourClock}
+          showDate={theme.showDate}
+          isTopEdge={theme.dockEdge === "top"}
+          activePopover={rightPopover}
+          pillElRef={rightDrop.pillElRef}
+          onSyncBounds={rightDrop.syncBounds}
+          onPointerEnter={rightDrop.onPointerEnter}
+          onPointerLeave={rightDrop.onPointerLeave}
+          onActivePopoverChange={setRightPopover}
+          onToggleExpand={() => {
+            if (rightDrop.isExpandedLayout) rightDrop.forceCollapse();
+            else rightDrop.beginExpand();
+          }}
+          onTogglePin={() => updateTheme({ rightPillPinned: !theme.rightPillPinned })}
+        />
+      </div>
     </div>
   );
 }

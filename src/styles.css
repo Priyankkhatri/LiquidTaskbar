@@ -37,10 +37,487 @@ body,
   padding: 0 12px 12px 12px;
 }
 
+.triad-stage {
+  position: relative;
+  flex-shrink: 0;
+  pointer-events: none;
+}
+
+.triad-glass-backdrop {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.triad-side-pill {
+  position: absolute;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  overflow: hidden;
+  pointer-events: auto;
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.triad-side-pill.is-light-backdrop {
+  color: rgba(15, 23, 42, 0.88);
+}
+
+.triad-pill-trigger {
+  width: 100%;
+  height: 100%;
+  border: none;
+  background: transparent;
+  color: inherit;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 10px;
+  cursor: pointer;
+  outline: none;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+
+.triad-collapsed-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: currentColor;
+  opacity: 0.56;
+  transition: opacity 140ms ease, transform 140ms ease;
+  flex-shrink: 0;
+}
+
+.triad-pill-trigger:hover .triad-collapsed-dot {
+  opacity: 0.88;
+  transform: scale(1.15);
+}
+
+.triad-placeholder-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0.82;
+}
+
+.triad-right-controls {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 0 10px 0 10px;
+  box-sizing: border-box;
+}
+
+.triad-right-pill .triad-stagger-item {
+  opacity: 0;
+  transform: translateX(-6px);
+  transition:
+    opacity 110ms ease-in,
+    transform 120ms ease-in;
+  transition-delay: 0ms;
+}
+
+.triad-left-pill .triad-stagger-item {
+  opacity: 0;
+  transform: translateX(6px);
+  transition:
+    opacity 110ms ease-in,
+    transform 120ms ease-in;
+  transition-delay: 0ms;
+}
+
+.triad-right-pill.is-content-visible .triad-stagger-item,
+.triad-left-pill.is-content-visible .triad-stagger-item {
+  opacity: 1;
+  transform: translateX(0);
+  transition:
+    opacity 160ms ease-out,
+    transform 190ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition-delay: calc(var(--stagger-idx, 0) * 24ms);
+}
+
+.triad-right-pill.is-reduced-motion .triad-stagger-item,
+.triad-left-pill.is-reduced-motion .triad-stagger-item {
+  transform: none;
+  transition: opacity 100ms ease-out;
+  transition-delay: 0ms;
+}
+
+.triad-left-expanded-inner {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.triad-weather-chip {
+  border: none;
+  background: rgba(255, 255, 255, 0.08);
+  color: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 7px;
+  margin-right: 8px;
+  border-radius: 10px;
+  cursor: pointer;
+  outline: none;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.triad-weather-chip:hover,
+.triad-weather-chip.is-active {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.triad-side-pill.is-light-backdrop .triad-weather-chip {
+  background: rgba(15, 23, 42, 0.07);
+}
+
+.triad-side-pill.is-light-backdrop .triad-weather-chip:hover,
+.triad-side-pill.is-light-backdrop .triad-weather-chip.is-active {
+  background: rgba(15, 23, 42, 0.13);
+}
+
+.triad-weather-chip.is-stale {
+  opacity: 0.72;
+}
+
+.triad-left-popover {
+  position: absolute;
+  z-index: 20;
+  pointer-events: auto;
+  border-radius: 16px;
+  padding: 10px 12px;
+  box-sizing: border-box;
+  background: rgba(20, 24, 32, 0.88);
+  backdrop-filter: blur(22px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+  color: rgba(255, 255, 255, 0.94);
+}
+
+.triad-left-popover.is-light-backdrop {
+  background: rgba(244, 247, 252, 0.9);
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.18);
+  color: rgba(15, 23, 42, 0.92);
+}
+
+.triad-sys-btn,
+.triad-sys-battery,
+.triad-clock-btn,
+.triad-collapse-dot-btn {
+  border: none;
+  background: transparent;
+  color: inherit;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  height: 30px;
+  padding: 0 6px;
+  cursor: pointer;
+  outline: none;
+  transition: background-color 140ms ease, transform 140ms ease;
+  flex-shrink: 0;
+}
+
+.triad-sys-btn:hover,
+.triad-sys-battery:hover,
+.triad-clock-btn:hover,
+.triad-collapse-dot-btn:hover,
+.triad-sys-btn.is-active,
+.triad-sys-battery.is-active,
+.triad-clock-btn.is-active {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.triad-side-pill.is-light-backdrop .triad-sys-btn:hover,
+.triad-side-pill.is-light-backdrop .triad-sys-battery:hover,
+.triad-side-pill.is-light-backdrop .triad-clock-btn:hover,
+.triad-side-pill.is-light-backdrop .triad-collapse-dot-btn:hover,
+.triad-side-pill.is-light-backdrop .triad-sys-btn.is-active,
+.triad-side-pill.is-light-backdrop .triad-sys-battery.is-active,
+.triad-side-pill.is-light-backdrop .triad-clock-btn.is-active {
+  background: rgba(15, 23, 42, 0.1);
+}
+
+.triad-sys-battery {
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.triad-sys-battery.is-critical {
+  color: #f87171;
+}
+
+.triad-clock-btn {
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  line-height: 1.08;
+  padding: 0 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.triad-clock-time {
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.triad-clock-date {
+  font-size: 9.5px;
+  opacity: 0.72;
+}
+
+.triad-collapse-dot-btn,
+.triad-pin-btn {
+  width: 24px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  cursor: pointer;
+  outline: none;
+  opacity: 0.68;
+  transition: opacity 140ms ease, background-color 140ms ease;
+  flex-shrink: 0;
+}
+
+.triad-pin-btn:hover,
+.triad-pin-btn.is-pinned {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.triad-side-pill.is-light-backdrop .triad-pin-btn:hover,
+.triad-side-pill.is-light-backdrop .triad-pin-btn.is-pinned {
+  background: rgba(15, 23, 42, 0.1);
+}
+
+.triad-right-popover {
+  position: absolute;
+  z-index: 20;
+  pointer-events: auto;
+  border-radius: 16px;
+  padding: 10px 12px;
+  box-sizing: border-box;
+  background: rgba(20, 24, 32, 0.88);
+  backdrop-filter: blur(22px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+  color: rgba(255, 255, 255, 0.94);
+}
+
+.triad-right-popover.is-light-backdrop {
+  background: rgba(244, 247, 252, 0.9);
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.18);
+  color: rgba(15, 23, 42, 0.92);
+}
+
+.triad-popover-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.triad-popover-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.triad-popover-title {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.triad-popover-value {
+  font-size: 11.5px;
+  opacity: 0.8;
+  font-variant-numeric: tabular-nums;
+}
+
+.triad-popover-sub {
+  font-size: 11px;
+  opacity: 0.74;
+}
+
+.triad-volume-slider {
+  flex: 1;
+  accent-color: #60a5fa;
+  cursor: pointer;
+}
+
+.triad-popover-link {
+  border: none;
+  background: rgba(255, 255, 255, 0.1);
+  color: inherit;
+  border-radius: 8px;
+  padding: 5px 8px;
+  font-size: 11px;
+  cursor: pointer;
+  text-align: center;
+}
+
+.triad-right-popover.is-light-backdrop .triad-popover-link {
+  background: rgba(15, 23, 42, 0.08);
+}
+
+.triad-collapsed-dot.is-playing {
+  background: #34d399;
+  opacity: 0.92;
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.55);
+}
+
+.triad-media-empty,
+.triad-media-player {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px 0 8px;
+  box-sizing: border-box;
+}
+
+.triad-media-art {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  overflow: hidden;
+  flex-shrink: 0;
+  background: rgba(255, 255, 255, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.triad-media-art img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.triad-media-art-fallback {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.09);
+  opacity: 0.78;
+  flex-shrink: 0;
+}
+
+.triad-side-pill.is-light-backdrop .triad-media-art-fallback {
+  background: rgba(15, 23, 42, 0.08);
+}
+
+.triad-media-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  line-height: 1.18;
+}
+
+.triad-media-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.triad-media-artist {
+  font-size: 10px;
+  opacity: 0.72;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.triad-media-transport {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.triad-media-transport .triad-sys-btn {
+  width: 24px;
+  height: 28px;
+  padding: 0;
+}
+
+.triad-media-transport .triad-sys-btn:disabled {
+  opacity: 0.34;
+  cursor: default;
+}
+
+.triad-media-progress-track {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  bottom: 2px;
+  height: 2px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.triad-side-pill.is-light-backdrop .triad-media-progress-track {
+  background: rgba(15, 23, 42, 0.12);
+}
+
+.triad-media-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.76);
+  transition: width 280ms linear;
+}
+
+.triad-side-pill.is-light-backdrop .triad-media-progress-fill {
+  background: rgba(15, 23, 42, 0.72);
+}
+
 /* Single cohesive clear optical Liquid Glass slab */
 .liquid-dock {
   position: relative;
   flex-shrink: 0;
+  pointer-events: auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -132,6 +609,14 @@ body,
   align-items: center;
   gap: 8px;
   height: 100%;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.dock-apps::-webkit-scrollbar {
+  display: none;
 }
 
 .dock-item-wrapper {
@@ -159,6 +644,23 @@ body,
 
 .dock-icon-btn.needs-attention .running-dot {
   box-shadow: 0 0 8px rgba(255, 255, 255, 0.72);
+}
+
+.dock-icon-btn.is-preview-origin::after {
+  content: "";
+  position: absolute;
+  inset: 2px 0 5px 0;
+  border-radius: 13px;
+  pointer-events: none;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    0 0 12px rgba(255, 255, 255, 0.16);
+  background: radial-gradient(
+    circle at 50% 25%,
+    rgba(255, 255, 255, 0.14),
+    rgba(255, 255, 255, 0.02) 72%
+  );
+  transition: opacity 160ms ease-out;
 }
 
 .active-glass-pill {
@@ -526,7 +1028,7 @@ body,
   cursor: pointer;
 }
 
-/* Phase 3: Liquid Frost Window Preview Window */
+/* Phase 3 + Bug 01: Unified Liquid Glass Window Preview Surface */
 .window-preview-shell {
   width: 100%;
   height: 100%;
@@ -539,53 +1041,106 @@ body,
   padding: 4px;
 }
 
+.preview-glass-frame {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 20px;
+  overflow: hidden;
+  box-sizing: border-box;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.085);
+}
+
+.preview-glass-frame.is-hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.preview-glass-frame.is-open {
+  opacity: 1;
+}
+
+.preview-glass-surface-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border-radius: 20px;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.preview-glass-surface-layer canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
 .window-preview-panel {
   position: relative;
+  z-index: 1;
   width: 100%;
   height: 100%;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 12px 12px;
+  padding: 9px 11px 11px;
   box-sizing: border-box;
-  border-radius: 18px;
-  background: linear-gradient(
-    180deg,
-    rgba(20, 25, 36, 0.89) 0%,
-    rgba(12, 16, 24, 0.93) 100%
-  );
-  backdrop-filter: blur(28px) saturate(165%);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.22),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.06),
-    inset 0 0 18px rgba(0, 0, 0, 0.14);
+  border-radius: 20px;
+  background: transparent;
   color: rgba(248, 250, 252, 0.96);
   overflow: hidden;
 }
 
-.window-preview-panel.is-light-backdrop {
+.window-preview-panel.is-css-fallback {
   background: linear-gradient(
     180deg,
-    rgba(248, 250, 253, 0.91) 0%,
-    rgba(236, 241, 248, 0.94) 100%
+    rgba(16, 20, 30, 0.84) 0%,
+    rgba(11, 14, 22, 0.88) 100%
   );
-  border-color: rgba(15, 23, 42, 0.14);
+  backdrop-filter: blur(26px) saturate(130%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.25);
+}
+
+.window-preview-panel.has-webgl-glass {
+  background: transparent;
+  border: none;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.13);
+}
+
+.window-preview-panel.has-webgl-glass.is-light-backdrop {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.65),
+    inset 0 0 0 1px rgba(15, 23, 42, 0.09);
+}
+
+.window-preview-panel.is-light-backdrop {
+  color: rgba(15, 23, 42, 0.94);
+}
+
+.window-preview-panel.is-css-fallback.is-light-backdrop {
+  background: linear-gradient(
+    180deg,
+    rgba(244, 247, 252, 0.84) 0%,
+    rgba(232, 238, 246, 0.88) 100%
+  );
+  border-color: rgba(15, 23, 42, 0.10);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.85),
-    inset 0 -1px 0 rgba(15, 23, 42, 0.08),
-    inset 0 0 14px rgba(15, 23, 42, 0.03);
-  color: rgba(15, 23, 42, 0.92);
+    inset 0 -1px 0 rgba(15, 23, 42, 0.06);
 }
 
 .preview-panel-specular {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  background: radial-gradient(
-    75% 42% at 50% 0%,
-    rgba(255, 255, 255, 0.14),
-    transparent 70%
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.055) 0%,
+    rgba(255, 255, 255, 0.01) 24%,
+    transparent 50%
   );
 }
 
@@ -594,30 +1149,38 @@ body,
 }
 
 .window-preview-panel.profile-balanced .preview-panel-specular {
-  opacity: 0.75;
+  opacity: 0.72;
 }
 
 .window-preview-panel.profile-expressive .preview-panel-specular {
-  opacity: 1;
+  opacity: 0.92;
 }
 
 .window-preview-panel.is-light-backdrop .preview-panel-specular {
-  background: radial-gradient(
-    75% 42% at 50% 0%,
-    rgba(255, 255, 255, 0.45),
-    transparent 70%
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.28) 0%,
+    rgba(255, 255, 255, 0.05) 26%,
+    transparent 52%
   );
 }
 
+/* Layer B: Calm, stabilized header plane above cards */
 .preview-panel-header {
   position: relative;
   z-index: 1;
   display: flex;
   align-items: center;
   gap: 7px;
-  height: 20px;
-  padding: 0 2px;
+  height: 24px;
+  padding: 0 5px 4px;
+  margin-bottom: -1px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   flex-shrink: 0;
+}
+
+.window-preview-panel.is-light-backdrop .preview-panel-header {
+  border-bottom-color: rgba(15, 23, 42, 0.07);
 }
 
 .preview-panel-app-icon {
@@ -627,6 +1190,7 @@ body,
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.25));
 }
 
 .preview-panel-app-icon img {
@@ -638,19 +1202,33 @@ body,
 .preview-panel-app-name {
   font-size: 11.5px;
   font-weight: 600;
-  letter-spacing: 0.01em;
-  opacity: 0.92;
+  letter-spacing: -0.005em;
+  opacity: 0.94;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
+}
+
+.window-preview-panel.is-light-backdrop .preview-panel-app-name {
+  text-shadow: 0 1px 1px rgba(255, 255, 255, 0.45);
 }
 
 .preview-panel-count {
   margin-left: auto;
   font-size: 10.5px;
-  font-weight: 500;
-  opacity: 0.62;
+  font-weight: 550;
+  opacity: 0.78;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(10, 14, 22, 0.34);
+  border: 1px solid rgba(255, 255, 255, 0.07);
   white-space: nowrap;
+}
+
+.window-preview-panel.is-light-backdrop .preview-panel-count {
+  background: rgba(255, 255, 255, 0.56);
+  border-color: rgba(15, 23, 42, 0.08);
 }
 
 .preview-cards-grid {
@@ -660,7 +1238,7 @@ body,
   flex-direction: row;
   align-items: stretch;
   justify-content: center;
-  gap: 10px;
+  gap: 9px;
   flex: 1;
   min-height: 0;
 }
@@ -673,18 +1251,20 @@ body,
   padding-right: 2px;
 }
 
+/* Layer C: Darker, slightly more opaque smoked graphite cards integrated inside outer shell */
 .preview-card {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   width: 214px;
   min-width: 0;
   flex: 1 1 0;
   padding: 6px;
   border-radius: 13px;
-  background: rgba(255, 255, 255, 0.045);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(11, 15, 23, 0.54);
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
   box-sizing: border-box;
   cursor: pointer;
   outline: none;
@@ -697,31 +1277,33 @@ body,
 
 .preview-card:hover,
 .preview-card:focus-visible {
-  background: rgba(255, 255, 255, 0.11);
-  border-color: rgba(255, 255, 255, 0.3);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  background: rgba(15, 20, 31, 0.66);
+  border-color: rgba(255, 255, 255, 0.22);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20);
 }
 
 .window-preview-panel.is-light-backdrop .preview-card {
-  background: rgba(15, 23, 42, 0.045);
-  border-color: rgba(15, 23, 42, 0.1);
+  background: rgba(255, 255, 255, 0.56);
+  border-color: rgba(15, 23, 42, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.80);
 }
 
 .window-preview-panel.is-light-backdrop .preview-card:hover,
 .window-preview-panel.is-light-backdrop .preview-card:focus-visible {
-  background: rgba(15, 23, 42, 0.09);
-  border-color: rgba(15, 23, 42, 0.24);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+  background: rgba(255, 255, 255, 0.76);
+  border-color: rgba(15, 23, 42, 0.20);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95);
 }
 
 .preview-card.is-active {
-  border-color: rgba(255, 255, 255, 0.26);
-  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.20);
+  background: rgba(14, 19, 30, 0.64);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
 
 .window-preview-panel.is-light-backdrop .preview-card.is-active {
-  border-color: rgba(15, 23, 42, 0.22);
-  background: rgba(15, 23, 42, 0.07);
+  border-color: rgba(15, 23, 42, 0.18);
+  background: rgba(255, 255, 255, 0.68);
 }
 
 .preview-card-header {
@@ -729,6 +1311,7 @@ body,
   align-items: center;
   gap: 5px;
   height: 22px;
+  padding: 0 2px;
   flex-shrink: 0;
 }
 
@@ -751,10 +1334,15 @@ body,
   flex: 1;
   min-width: 0;
   font-size: 11px;
-  font-weight: 550;
+  font-weight: 560;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.26);
+}
+
+.window-preview-panel.is-light-backdrop .preview-card-title {
+  text-shadow: 0 1px 1px rgba(255, 255, 255, 0.45);
 }
 
 .preview-badge-min {
@@ -765,33 +1353,37 @@ body,
   height: 16px;
   border-radius: 5px;
   background: rgba(255, 255, 255, 0.12);
-  opacity: 0.78;
+  opacity: 0.84;
   flex-shrink: 0;
 }
 
 .window-preview-panel.is-light-backdrop .preview-badge-min {
-  background: rgba(15, 23, 42, 0.1);
+  background: rgba(15, 23, 42, 0.08);
 }
 
 .preview-close-btn {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 6px;
+  width: 19px;
+  height: 19px;
+  border-radius: 999px;
   border: none;
-  background: transparent;
+  background: rgba(255, 255, 255, 0.06);
   color: inherit;
-  opacity: 0.65;
+  opacity: 0.72;
   cursor: pointer;
   padding: 0;
   flex-shrink: 0;
   transition: background 0.12s ease, opacity 0.12s ease, color 0.12s ease;
 }
 
+.window-preview-panel.is-light-backdrop .preview-close-btn {
+  background: rgba(15, 23, 42, 0.06);
+}
+
 .preview-close-btn:hover:not(:disabled) {
-  background: rgba(239, 68, 68, 0.85);
+  background: rgba(239, 68, 68, 0.88);
   color: #fff;
   opacity: 1;
 }
@@ -801,13 +1393,14 @@ body,
   cursor: default;
 }
 
+/* Layer D: Clean inset substrate for DWM thumbnail without stacking heavy second border */
 .preview-card-thumb {
   position: relative;
   flex: 1;
   min-height: 92px;
-  border-radius: 10px;
-  background: rgba(8, 11, 18, 0.42);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 9px;
+  background: rgba(6, 9, 15, 0.30);
+  border: none;
   overflow: hidden;
   display: flex;
   align-items: center;
@@ -815,12 +1408,12 @@ body,
 }
 
 .window-preview-panel.is-light-backdrop .preview-card-thumb {
-  background: rgba(226, 232, 240, 0.56);
-  border-color: rgba(15, 23, 42, 0.08);
+  background: rgba(15, 23, 42, 0.035);
 }
 
 .preview-thumb-fallback {
-  font-size: 10.5px;
-  opacity: 0.32;
+  font-size: 10px;
+  font-weight: 500;
+  opacity: 0.34;
   pointer-events: none;
 }

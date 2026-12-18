@@ -4,6 +4,7 @@ import { Check, Copy, RotateCcw, X } from "lucide-react";
 import { BlurMode, DEFAULT_THEME, DockEdge, DockMode, GlassRendererMode, MotionProfile, THEME_PRESETS, ThemeConfig } from "../types";
 import { MOTION_PROFILES } from "../motion/MotionProfile";
 import { markUserBlurChoice } from "../utils/themeMigration";
+import { TriadWeatherState } from "./triad/triadTypes";
 
 interface Props {
   theme: ThemeConfig;
@@ -11,6 +12,7 @@ interface Props {
   captureUs: number | null;
   reducedMotion?: boolean;
   rendererMode?: GlassRendererMode;
+  weather?: TriadWeatherState & { refresh: () => void };
   onRendererModeChange?: (mode: GlassRendererMode) => void;
   onToggleStartup: (enable: boolean) => void;
   onChange: (patch: Partial<ThemeConfig>) => void;
@@ -23,12 +25,14 @@ export function CustomizerPanel({
   captureUs,
   reducedMotion = false,
   rendererMode,
+  weather,
   onRendererModeChange,
   onToggleStartup,
   onChange,
   onClose,
 }: Props) {
   const [copied, setCopied] = useState(false);
+  const [cityDraft, setCityDraft] = useState(theme.weatherLocation);
 
   const handleCopyTheme = () => {
     navigator.clipboard?.writeText(JSON.stringify(theme, null, 2)).then(() => {
@@ -355,6 +359,89 @@ export function CustomizerPanel({
             onChange={(e) => onChange({ springStiffness: parseInt(e.target.value, 10) })}
           />
         </div>
+
+        <label className="toggle-chip">
+          <input
+            type="checkbox"
+            checked={theme.leftPillPinned}
+            onChange={(e) => onChange({ leftPillPinned: e.target.checked })}
+          />
+          <span>Pin Left Pill</span>
+        </label>
+
+        <label className="toggle-chip">
+          <input
+            type="checkbox"
+            checked={theme.rightPillPinned}
+            onChange={(e) => onChange({ rightPillPinned: e.target.checked })}
+          />
+          <span>Pin Right Pill</span>
+        </label>
+
+        <label className="toggle-chip">
+          <input
+            type="checkbox"
+            checked={theme.weatherEnabled}
+            onChange={(e) => onChange({ weatherEnabled: e.target.checked })}
+          />
+          <span>Triad Weather (Opt-In)</span>
+        </label>
+
+        {theme.weatherEnabled && (
+          <div className="control-row">
+            <span>City (Open-Meteo, manual only)</span>
+            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <input
+                type="text"
+                placeholder="e.g. London, Mumbai"
+                value={cityDraft}
+                onChange={(e) => setCityDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    onChange({ weatherLocation: cityDraft.trim() });
+                  }
+                }}
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  borderRadius: 8,
+                  border: "1px solid rgba(255,255,255,0.16)",
+                  background: "rgba(255,255,255,0.08)",
+                  color: "inherit",
+                  padding: "4px 8px",
+                  fontSize: 11,
+                }}
+              />
+              <button
+                type="button"
+                className="preset-pill"
+                onClick={() => onChange({ weatherLocation: cityDraft.trim() })}
+              >
+                Apply
+              </button>
+              {weather && (
+                <button
+                  type="button"
+                  className="preset-pill"
+                  onClick={weather.refresh}
+                >
+                  {weather.error ? "Retry" : "Refresh"}
+                </button>
+              )}
+            </div>
+            {weather && (
+              <span style={{ fontSize: 10, opacity: 0.72 }}>
+                {weather.loading
+                  ? "Updating weather..."
+                  : weather.error
+                    ? `Error: ${weather.error}${weather.snapshot ? " (showing cached)" : ""}`
+                    : weather.snapshot
+                      ? `${weather.snapshot.resolvedName} • ${weather.snapshot.tempC}°C • Updated ${new Date(weather.snapshot.updatedAtMs).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}`
+                      : "Enter a city and click Apply"}
+              </span>
+            )}
+          </div>
+        )}
       </div>
     </motion.div>
   );

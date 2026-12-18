@@ -9,6 +9,7 @@ interface DockItemProps {
   theme: Pick<ThemeConfig, "dockHeight" | "dockEdge">;
   indicatorTransition: ProfileMotionPresets["indicatorTransition"];
   reducedMotion: boolean;
+  isPreviewOrigin?: boolean;
   registerIcon: (id: string, el: HTMLElement | null) => void;
   onClick: (item: DockAppItem) => void;
   onContextMenu?: (e: React.MouseEvent, item: DockAppItem) => void;
@@ -21,6 +22,7 @@ export const DockItem = React.memo(function DockItem({
   theme,
   indicatorTransition,
   reducedMotion,
+  isPreviewOrigin = false,
   registerIcon,
   onClick,
   onContextMenu,
@@ -49,7 +51,7 @@ export const DockItem = React.memo(function DockItem({
         ref={buttonRef}
         type="button"
         data-item-id={item.id}
-        className={`dock-icon-btn ${item.isActive ? "is-active" : ""} ${item.needsAttention ? "needs-attention" : ""}`}
+        className={`dock-icon-btn ${item.isActive ? "is-active" : ""} ${item.needsAttention ? "needs-attention" : ""} ${isPreviewOrigin ? "is-preview-origin" : ""}`}
         style={{
           width: baseSize,
           height: baseSize,

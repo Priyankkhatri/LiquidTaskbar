@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::io::AsRawHandle;
@@ -15,11 +15,11 @@ use windows::Win32::Foundation::{
     POINT, RECT, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject,
-    SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE,
-    HDC, HMONITOR, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
-    SRCCOPY,
+    CreateCompatibleDC, CreateDIBSection, CreateRectRgn, CombineRgn, DeleteDC, DeleteObject,
+    EnumDisplayMonitors, GetDC, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC,
+    SelectObject, SetStretchBltMode, SetWindowRgn, StretchBlt, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, HALFTONE, HDC, HMONITOR, HRGN, MONITORINFO, MONITORINFOEXW,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RGN_OR, SRCCOPY,
 };
 use windows::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
@@ -40,12 +40,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetCursorPos, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, SendMessageTimeoutW,
     SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow, ShowWindowAsync,
-    SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
-    PBT_APMSUSPEND, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY, WM_NULL, WM_POWERBROADCAST, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    SystemParametersInfoW, GWL_EXSTYLE, HTTRANSPARENT, HWND_TOPMOST, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_APMPOWERSTATUSCHANGE,
+    SMTO_ABORTIFHUNG, SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NULL, WM_POWERBROADCAST, WM_TIMECHANGE, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
+use windows::Win32::UI::WindowsAndMessaging::EnumChildWindows;
 use tauri::Emitter;
 
 pub fn set_dock_visible(hwnd: HWND, visible: bool) {
@@ -1294,6 +1297,11 @@ static RESUME_COUNT: AtomicU64 = AtomicU64::new(0);
 static DISPLAY_CHANGE_COUNT: AtomicU64 = AtomicU64::new(0);
 static DPI_CHANGE_COUNT: AtomicU64 = AtomicU64::new(0);
 static LIFECYCLE_APP_HANDLE: OnceLock<Mutex<Option<tauri::AppHandle>>> = OnceLock::new();
+static SUBCLASSED_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+
+fn subclassed_hwnds() -> &'static Mutex<HashSet<isize>> {
+    SUBCLASSED_HWNDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
 
 fn lifecycle_app_handle() -> &'static Mutex<Option<tauri::AppHandle>> {
     LIFECYCLE_APP_HANDLE.get_or_init(|| Mutex::new(None))
@@ -1404,6 +1412,16 @@ unsafe extern "system" fn dock_lifecycle_subclass_proc(
                 handle_power_suspend();
             } else if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
                 handle_power_resume(hwnd);
+                crate::win32_triad_system::wake_triad_system_watcher();
+            } else if ev == PBT_APMPOWERSTATUSCHANGE {
+                crate::win32_triad_system::wake_triad_system_watcher();
+            }
+        }
+        WM_TIMECHANGE => {
+            if let Ok(g) = lifecycle_app_handle().lock() {
+                if let Some(ref app) = *g {
+                    let _ = app.emit("triad-time-change", ());
+                }
             }
         }
         WM_DISPLAYCHANGE => {
@@ -1412,8 +1430,59 @@ unsafe extern "system" fn dock_lifecycle_subclass_proc(
         WM_DPICHANGED => {
             handle_display_or_dpi_change(hwnd, true);
         }
+        WM_NCHITTEST => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if !crate::win32_windows::is_screen_point_in_dock_hit_rects(hwnd, POINT { x, y }) {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
+        }
+        msg if msg == crate::win32_windows::WM_APP_TRIAD_HITTEST => {
+            unsafe extern "system" fn set_child_trans(child: HWND, lp: LPARAM) -> BOOL {
+                let want = lp.0 != 0;
+                let ex = GetWindowLongW(child, GWL_EXSTYLE);
+                let trans = WS_EX_TRANSPARENT.0 as i32;
+                let next_ex = if want { ex | trans } else { ex & !trans };
+                if next_ex != ex {
+                    let _ = SetWindowLongW(child, GWL_EXSTYLE, next_ex);
+                    let _ = SetWindowPos(
+                        child,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
+                BOOL(1)
+            }
+            let want_transparent = wparam.0 != 0;
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let trans = WS_EX_TRANSPARENT.0 as i32;
+            let next_ex = if want_transparent { ex | trans } else { ex & !trans };
+            if next_ex != ex {
+                let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next_ex);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            let _ = EnumChildWindows(hwnd, Some(set_child_trans), LPARAM(want_transparent as isize));
+            return LRESULT(0);
+        }
         WM_NCDESTROY => {
-            LIFECYCLE_SUBCLASS_INSTALLED.store(false, Ordering::SeqCst);
+            if let Ok(mut set) = subclassed_hwnds().lock() {
+                set.remove(&(hwnd.0 as isize));
+                LIFECYCLE_SUBCLASS_INSTALLED.store(!set.is_empty(), Ordering::SeqCst);
+            } else {
+                LIFECYCLE_SUBCLASS_INSTALLED.store(false, Ordering::SeqCst);
+            }
             let _ = RemoveWindowSubclass(hwnd, Some(dock_lifecycle_subclass_proc), u_id_subclass);
         }
         _ => {}
@@ -1428,8 +1497,11 @@ pub fn install_window_lifecycle_subclass(dock_hwnd: HWND, app: tauri::AppHandle)
     if let Ok(mut g) = lifecycle_app_handle().lock() {
         *g = Some(app);
     }
-    if LIFECYCLE_SUBCLASS_INSTALLED.swap(true, Ordering::SeqCst) {
-        return;
+    let raw = dock_hwnd.0 as isize;
+    if let Ok(set) = subclassed_hwnds().lock() {
+        if set.contains(&raw) {
+            return;
+        }
     }
     let ok = unsafe {
         SetWindowSubclass(
@@ -1440,9 +1512,71 @@ pub fn install_window_lifecycle_subclass(dock_hwnd: HWND, app: tauri::AppHandle)
         )
         .as_bool()
     };
-    if !ok {
-        LIFECYCLE_SUBCLASS_INSTALLED.store(false, Ordering::SeqCst);
+    if ok {
+        if let Ok(mut set) = subclassed_hwnds().lock() {
+            set.insert(raw);
+            LIFECYCLE_SUBCLASS_INSTALLED.store(true, Ordering::SeqCst);
+        }
     }
+}
+
+pub fn set_triad_hit_rects(hwnd: HWND, logical_rects: &[[i32; 4]]) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let scale = get_dpi_scale(hwnd);
+    let phys_rects: Vec<RECT> = logical_rects
+        .iter()
+        .filter_map(|r| {
+            let l = (r[0] as f64 * scale).round() as i32;
+            let t = (r[1] as f64 * scale).round() as i32;
+            let ri = (r[2] as f64 * scale).round() as i32;
+            let b = (r[3] as f64 * scale).round() as i32;
+            if ri > l && b > t {
+                Some(RECT {
+                    left: l,
+                    top: t,
+                    right: ri,
+                    bottom: b,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    crate::win32_windows::sync_triad_hit_rects(hwnd, &phys_rects);
+    unsafe {
+        if phys_rects.is_empty() {
+            let _ = SetWindowRgn(hwnd, HRGN::default(), BOOL(1));
+            return;
+        }
+        let mut combined: Option<HRGN> = None;
+        for r in &phys_rects {
+            let rgn = CreateRectRgn(r.left, r.top, r.right, r.bottom);
+            if rgn.0.is_null() {
+                continue;
+            }
+            if let Some(acc) = combined {
+                let _ = CombineRgn(acc, acc, rgn, RGN_OR);
+                let _ = DeleteObject(rgn);
+            } else {
+                combined = Some(rgn);
+            }
+        }
+        if let Some(acc) = combined {
+            if SetWindowRgn(hwnd, acc, BOOL(1)) == 0 {
+                let _ = DeleteObject(acc);
+            }
+        }
+    }
+}
+
+pub fn get_monitor_logical_size(hwnd: HWND) -> [i32; 2] {
+    let scale = get_dpi_scale(hwnd).max(0.5);
+    let mon = get_monitor_rect_for_hwnd(hwnd);
+    let lw = ((mon.right - mon.left) as f64 / scale).round() as i32;
+    let lh = ((mon.bottom - mon.top) as f64 / scale).round() as i32;
+    [lw.max(320), lh.max(240)]
 }
 
 pub struct TaskbarRestoreGuard;
@@ -2343,6 +2477,19 @@ mod tests {
     }
 
     #[test]
+    fn preview_backdrop_capture_rect_covers_window_or_avoids_self_capture() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let preview_wr = RECT { left: 620, top: 774, right: 1296, bottom: 1000 };
+        assert_eq!(
+            compute_preview_backdrop_capture_rect(preview_wr, mon, true),
+            (620, 774, 676, 226)
+        );
+        let (sx, sy, sw, sh) = compute_preview_backdrop_capture_rect(preview_wr, mon, false);
+        assert_eq!((sx, sw), (620, 676));
+        assert!(sy + sh <= preview_wr.top && sy >= mon.top && sh >= 48);
+    }
+
+    #[test]
     fn primary_monitor_origin_rect_is_valid_and_env_change_triggers_resync() {
         let mon = get_primary_monitor_rect(HWND(std::ptr::null_mut()));
         assert!(mon.right > mon.left && mon.bottom > mon.top);
@@ -2472,6 +2619,53 @@ pub fn compute_non_excluded_sample_strip(wr: RECT, mon: RECT, is_top_edge: bool)
 ///   (`190px`) window from vertically squashing 8x desktop content into the 60px pill texture.
 /// - When `exclude_from_capture` is false (`WDA_NONE` OBS mode), samples a 1:1 `pill_h` band
 ///   immediately adjacent to `wr` within monitor bounds instead of a 14px sliver stretched 3.4x.
+static PREVIEW_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+
+pub fn set_preview_hwnd_raw(hwnd: HWND) {
+    PREVIEW_HWND_RAW.store(hwnd.0 as isize, Ordering::SeqCst);
+}
+
+pub fn is_preview_hwnd(hwnd: HWND) -> bool {
+    let p = PREVIEW_HWND_RAW.load(Ordering::SeqCst);
+    p != 0 && p == (hwnd.0 as isize)
+}
+
+/// Computes the source screen capture rectangle for the floating preview WebViewWindow.
+/// - With `WDA_EXCLUDEFROMCAPTURE` active (`exclude_from_capture == true`), samples exact
+///   desktop pixels directly behind the preview popup (`wr` clamped inside `mon`).
+/// - With `WDA_NONE` screenshot mode (`exclude_from_capture == false`), samples the nearest
+///   disjoint background band adjacent to `wr` so self-capture feedback is avoided.
+pub fn compute_preview_backdrop_capture_rect(
+    wr: RECT,
+    mon: RECT,
+    exclude_from_capture: bool,
+) -> (i32, i32, i32, i32) {
+    let mon_w = (mon.right - mon.left).max(16);
+    let mon_h = (mon.bottom - mon.top).max(16);
+    let wr_l = wr.left.clamp(mon.left, mon.right - 16);
+    let wr_t = wr.top.clamp(mon.top, mon.bottom - 16);
+    let wr_w = (wr.right - wr_l).clamp(16, mon_w);
+    let wr_h = (wr.bottom - wr_t).clamp(16, mon_h);
+
+    if exclude_from_capture {
+        return (wr_l, wr_t, wr_w, wr_h);
+    }
+
+    let avail_above = (wr_t - mon.top - 2).max(0);
+    let avail_below = (mon.bottom - (wr_t + wr_h) - 2).max(0);
+    if avail_above >= avail_below && avail_above >= 24 {
+        let sh = wr_h.min(avail_above).max(24);
+        let sy = (wr_t - sh - 2).max(mon.top);
+        (wr_l, sy, wr_w, sh)
+    } else if avail_below >= 24 {
+        let sh = wr_h.min(avail_below).max(24);
+        let sy = (wr_t + wr_h + 2).min(mon.bottom - sh).max(mon.top);
+        (wr_l, sy, wr_w, sh)
+    } else {
+        (wr_l, wr_t, wr_w, wr_h)
+    }
+}
+
 pub fn compute_backdrop_capture_rect(
     wr: RECT,
     mon: RECT,

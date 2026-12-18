@@ -35,9 +35,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HICON, HWND_TOPMOST, ICON_BIG, ICON_SMALL2, MSG,
     MSLLHOOKSTRUCT, SMTO_ABORTIFHUNG, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     SW_HIDE, SW_MINIMIZE, SW_RESTORE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE, WH_MOUSE_LL, WM_CLOSE, WM_DESTROY, WM_GETICON, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_USER, WNDCLASSW, WS_CAPTION, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WDA_NONE, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY, WM_GETICON, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_USER, WNDCLASSW, WS_CAPTION,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 
 #[derive(Serialize, Clone)]
@@ -82,6 +83,27 @@ static DOCK_HWND_FOR_HOOK: AtomicIsize = AtomicIsize::new(0);
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
 static HOOK_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+pub const WM_APP_TRIAD_HITTEST: u32 = WM_APP + 77;
+const MAX_TRIAD_HIT_RECTS: usize = 4;
+
+struct AtomicRelRect {
+    left: AtomicI32,
+    top: AtomicI32,
+    right: AtomicI32,
+    bottom: AtomicI32,
+}
+
+impl AtomicRelRect {
+    const fn new() -> Self {
+        Self {
+            left: AtomicI32::new(0),
+            top: AtomicI32::new(0),
+            right: AtomicI32::new(0),
+            bottom: AtomicI32::new(0),
+        }
+    }
+}
+
 struct DockHookSlot {
     hwnd: AtomicIsize,
     visible: AtomicBool,
@@ -89,6 +111,9 @@ struct DockHookSlot {
     top: AtomicI32,
     right: AtomicI32,
     bottom: AtomicI32,
+    hit_rect_count: AtomicU32,
+    hit_rects: [AtomicRelRect; MAX_TRIAD_HIT_RECTS],
+    hit_transparent: AtomicBool,
 }
 
 impl DockHookSlot {
@@ -100,6 +125,14 @@ impl DockHookSlot {
             top: AtomicI32::new(0),
             right: AtomicI32::new(0),
             bottom: AtomicI32::new(0),
+            hit_rect_count: AtomicU32::new(0),
+            hit_rects: [
+                AtomicRelRect::new(),
+                AtomicRelRect::new(),
+                AtomicRelRect::new(),
+                AtomicRelRect::new(),
+            ],
+            hit_transparent: AtomicBool::new(false),
         }
     }
 }
@@ -836,6 +869,79 @@ pub fn is_point_outside_rect(pt: POINT, rect: RECT) -> bool {
     pt.x < rect.left || pt.x >= rect.right || pt.y < rect.top || pt.y >= rect.bottom
 }
 
+pub fn is_point_in_rel_rects(rel_x: i32, rel_y: i32, rects: &[RECT]) -> bool {
+    rects
+        .iter()
+        .any(|r| rel_x >= r.left && rel_x < r.right && rel_y >= r.top && rel_y < r.bottom)
+}
+
+fn slot_contains_point(slot: &DockHookSlot, pt: POINT, wr: RECT) -> bool {
+    if is_point_outside_rect(pt, wr) {
+        return false;
+    }
+    let count = (slot.hit_rect_count.load(Ordering::Acquire) as usize).min(MAX_TRIAD_HIT_RECTS);
+    if count == 0 {
+        return true;
+    }
+    let rel_x = pt.x - wr.left;
+    let rel_y = pt.y - wr.top;
+    for r in slot.hit_rects.iter().take(count) {
+        let l = r.left.load(Ordering::Relaxed);
+        let t = r.top.load(Ordering::Relaxed);
+        let ri = r.right.load(Ordering::Relaxed);
+        let b = r.bottom.load(Ordering::Relaxed);
+        if rel_x >= l && rel_x < ri && rel_y >= t && rel_y < b {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_screen_point_in_dock_hit_rects(hwnd: HWND, pt: POINT) -> bool {
+    let raw = hwnd.0 as isize;
+    if raw == 0 {
+        return true;
+    }
+    for slot in &DOCK_HOOK_SLOTS {
+        if slot.hwnd.load(Ordering::Relaxed) == raw && slot.visible.load(Ordering::Acquire) {
+            let wr = RECT {
+                left: slot.left.load(Ordering::Relaxed),
+                top: slot.top.load(Ordering::Relaxed),
+                right: slot.right.load(Ordering::Relaxed),
+                bottom: slot.bottom.load(Ordering::Relaxed),
+            };
+            return slot_contains_point(slot, pt, wr);
+        }
+    }
+    true
+}
+
+pub fn sync_triad_hit_rects(self_hwnd: HWND, rel_phys_rects: &[RECT]) {
+    let raw = self_hwnd.0 as isize;
+    if raw == 0 {
+        return;
+    }
+    sync_outside_click_hook_bounds(self_hwnd);
+    if let Some(slot) = DOCK_HOOK_SLOTS
+        .iter()
+        .find(|s| s.hwnd.load(Ordering::Relaxed) == raw)
+    {
+        let count = rel_phys_rects.len().min(MAX_TRIAD_HIT_RECTS);
+        for (i, r) in rel_phys_rects.iter().take(count).enumerate() {
+            slot.hit_rects[i].left.store(r.left, Ordering::Relaxed);
+            slot.hit_rects[i].top.store(r.top, Ordering::Relaxed);
+            slot.hit_rects[i].right.store(r.right, Ordering::Relaxed);
+            slot.hit_rects[i].bottom.store(r.bottom, Ordering::Relaxed);
+        }
+        slot.hit_rect_count.store(count as u32, Ordering::Release);
+        if count == 0 && slot.hit_transparent.swap(false, Ordering::AcqRel) {
+            unsafe {
+                let _ = PostMessageW(self_hwnd, WM_APP_TRIAD_HITTEST, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
 pub fn remove_outside_click_hook_bounds(self_hwnd: HWND) {
     let raw = self_hwnd.0 as isize;
     if raw == 0 {
@@ -931,6 +1037,38 @@ pub fn sync_preview_outside_click_bounds(preview_hwnd: HWND) {
 unsafe extern "system" fn outside_mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && !crate::win32_shell::is_shutdown_in_progress() {
         let msg = wparam.0 as u32;
+        if msg == WM_MOUSEMOVE && lparam.0 != 0 {
+            let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+            for slot in &DOCK_HOOK_SLOTS {
+                let raw = slot.hwnd.load(Ordering::Relaxed);
+                if raw == 0 || !slot.visible.load(Ordering::Acquire) {
+                    continue;
+                }
+                let count = slot.hit_rect_count.load(Ordering::Acquire);
+                if count == 0 {
+                    continue;
+                }
+                let wr = RECT {
+                    left: slot.left.load(Ordering::Relaxed),
+                    top: slot.top.load(Ordering::Relaxed),
+                    right: slot.right.load(Ordering::Relaxed),
+                    bottom: slot.bottom.load(Ordering::Relaxed),
+                };
+                if wr.right <= wr.left || wr.bottom <= wr.top {
+                    continue;
+                }
+                let inside_wr = !is_point_outside_rect(info.pt, wr);
+                let want_transparent = inside_wr && !slot_contains_point(slot, info.pt, wr);
+                if slot.hit_transparent.swap(want_transparent, Ordering::AcqRel) != want_transparent {
+                    let _ = PostMessageW(
+                        HWND(raw as *mut c_void),
+                        WM_APP_TRIAD_HITTEST,
+                        WPARAM(want_transparent as usize),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
         if msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
             if lparam.0 != 0 {
                 let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
@@ -946,7 +1084,7 @@ unsafe extern "system" fn outside_mouse_ll_proc(code: i32, wparam: WPARAM, lpara
                         };
                         if wr.right > wr.left && wr.bottom > wr.top {
                             any_dock_visible = true;
-                            if !is_point_outside_rect(info.pt, wr) {
+                            if slot_contains_point(slot, info.pt, wr) {
                                 inside_any_dock = true;
                                 break;
                             }
@@ -1542,5 +1680,21 @@ mod tests {
         assert!(!is_excluded_executable_or_pid(99, 42, "notepad.exe"));
         assert!(!activate_preview_window(0));
         assert!(!close_window_checked(0));
+    }
+
+    #[test]
+    fn triad_rel_hit_rects_pass_through_gaps_and_hit_capsules() {
+        let capsules = [
+            RECT { left: 0, top: 0, right: 34, bottom: 60 },
+            RECT { left: 50, top: 0, right: 810, bottom: 60 },
+            RECT { left: 826, top: 0, right: 860, bottom: 60 },
+        ];
+        // Inside Left, Center, Right capsules
+        assert!(is_point_in_rel_rects(16, 30, &capsules));
+        assert!(is_point_in_rel_rects(400, 30, &capsules));
+        assert!(is_point_in_rel_rects(840, 30, &capsules));
+        // Inside 16px gaps between Left<->Center and Center<->Right
+        assert!(!is_point_in_rel_rects(42, 30, &capsules));
+        assert!(!is_point_in_rel_rects(818, 30, &capsules));
     }
 }

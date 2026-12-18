@@ -231,7 +231,7 @@ void main() {
 	float maxC = max(col.r, max(col.g, col.b));
 	float minC = min(col.r, min(col.g, col.b));
 	float chroma = maxC - minC;
-	float vibScale = 1.0 + u_sat * (1.0 - smoothstep(0.15, 0.65, chroma) * 0.45);
+	float vibScale = clamp(1.0 + u_sat * (1.0 - smoothstep(0.15, 0.65, chroma) * 0.45), 0.25, 1.45);
 	col = mix(vec3(lum), col, vibScale);
 
 	// Subtle neutral optical tint + spatially varying core readability veil

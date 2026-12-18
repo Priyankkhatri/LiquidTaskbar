@@ -379,6 +379,14 @@ pub fn set_run_at_startup(enable: bool) -> bool {
     get_run_at_startup()
 }
 
+/// If the user has already opted into Windows startup, keep the Run entry
+/// pointing at the current executable path across upgrades or relocations.
+pub fn sync_run_at_startup_path_if_enabled() {
+    if get_run_at_startup() {
+        let _ = set_run_at_startup(true);
+    }
+}
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryMetrics {

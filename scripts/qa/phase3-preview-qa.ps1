@@ -123,7 +123,7 @@ function Create-PaintedWindow([string]$title, [System.Drawing.Color]$bg, [string
   return $f
 }
 
-Get-Process -Name "liquid-taskbar","taskbar-watchdog","notepad" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process -Name "liquid-taskbar","taskbar-watchdog" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 300
 
 $vite = Start-Process "cmd.exe" -ArgumentList "/c","npm run dev" -WorkingDirectory "D:\LiquidTaskbar" -WindowStyle Hidden -PassThru
@@ -212,34 +212,51 @@ public class QaDummyForm : Form {
   }
   $qaRed = Start-Process $dummyExe -ArgumentList '"QA Window Red" "#B91C1C"' -PassThru
   $qaBlue = Start-Process $dummyExe -ArgumentList '"QA Window Blue" "#1D4ED8"' -PassThru
+  foreach ($qp in @($qaRed, $qaBlue)) {
+    try { [void]$qp.WaitForInputIdle(3000) } catch {}
+  }
+  $swDummy = [System.Diagnostics.Stopwatch]::StartNew()
+  while ($swDummy.ElapsedMilliseconds -lt 5000) {
+    $qaRed.Refresh(); $qaBlue.Refresh()
+    if ($qaRed.MainWindowHandle -ne [IntPtr]::Zero -and $qaBlue.MainWindowHandle -ne [IntPtr]::Zero) { break }
+    Start-Sleep -Milliseconds 100
+  }
+  if ($qaRed.MainWindowHandle -eq [IntPtr]::Zero -or $qaBlue.MainWindowHandle -eq [IntPtr]::Zero) {
+    throw "QA Dummy windows failed to create MainWindowHandle (red=$($qaRed.MainWindowHandle), blue=$($qaBlue.MainWindowHandle))"
+  }
   # Keep focus neutral so Z-order doesn't hide dock
   [void][P3Win]::SetCursorPos(960, 400)
 
   function Get-LiveIcon($pattern) {
     $dr = New-Object P3Win+RECT; [void][P3Win]::GetWindowRect($dockHwnd, [ref]$dr)
-    $list = Invoke-CdpTab 9248 "http://localhost:1420/" '(() => { const btns = Array.from(document.querySelectorAll(".dock-icon-btn")); const out = btns.map(b => { let r = b.getBoundingClientRect(); return { aria: b.getAttribute("aria-label") || "", id: b.getAttribute("data-item-id"), x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) }; }); return JSON.stringify(out); })()' | ConvertFrom-Json
+    $snap = Invoke-CdpTab 9248 "http://localhost:1420/" '(() => { const strip = document.querySelector(".dock-apps"); const sr = strip ? strip.getBoundingClientRect() : { left: 20, right: window.innerWidth - 20 }; const btns = Array.from(document.querySelectorAll(".dock-icon-btn")); const out = btns.map(b => { let r = b.getBoundingClientRect(); return { aria: b.getAttribute("aria-label") || "", id: b.getAttribute("data-item-id"), x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) }; }); return JSON.stringify({ srLeft: Math.round(sr.left), srRight: Math.round(sr.right), out }); })()' | ConvertFrom-Json
+    $list = $snap.out
     $hit = $list | Where-Object { $_.aria -like $pattern } | Select-Object -First 1
-    if ($hit -and ($hit.x -lt 20 -or $hit.x -gt (($dr.Right - $dr.Left) - 20))) {
+    if ($hit -and ($hit.x -lt ($snap.srLeft + 16) -or $hit.x -gt ($snap.srRight - 16))) {
       $null = Invoke-CdpTab 9248 "http://localhost:1420/" ("(() => { const b = Array.from(document.querySelectorAll('.dock-icon-btn')).find(el => (el.getAttribute('data-item-id')||'') === " + ($hit.id | ConvertTo-Json) + "); if (b) b.scrollIntoView({ inline: 'center', block: 'nearest' }); })()")
-      Start-Sleep -Milliseconds 60
+      Start-Sleep -Milliseconds 80
       $list = Invoke-CdpTab 9248 "http://localhost:1420/" 'JSON.stringify(Array.from(document.querySelectorAll(".dock-icon-btn")).map(b => { const r = b.getBoundingClientRect(); return { aria: b.getAttribute("aria-label") || "", id: b.getAttribute("data-item-id"), x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2) }; }))' | ConvertFrom-Json
       $hit = $list | Where-Object { $_.aria -like $pattern } | Select-Object -First 1
     }
     return @{ dock = $dr; icon = $hit; list = $list }
   }
 
-  # Wait up to 5000ms for QA Dummy & Notepad icons to be enumerated on the primary dock
+  # Wait up to 8000ms for QA Dummy & Notepad icons to be enumerated on the primary dock
   $qaInfo = $null; $dockRect = $null; $qaTarget = $null; $npCheck = $null
   $swWaitIcons = [System.Diagnostics.Stopwatch]::StartNew()
-  while ($swWaitIcons.ElapsedMilliseconds -lt 5000) {
+  while ($swWaitIcons.ElapsedMilliseconds -lt 8000) {
     $qaInfo = Get-LiveIcon "*QA Window*"
+    if (-not $qaInfo.icon) { $qaInfo = Get-LiveIcon "*qa_dummy_app*" }
     $dockRect = $qaInfo.dock
     $qaTarget = $qaInfo.icon
     $npCheck = Get-LiveIcon "*Notepad*"
     if ($qaTarget -and $npCheck.icon) { break }
     Start-Sleep -Milliseconds 200
   }
-  if (-not $qaTarget) { throw "Expected QA Dummy window on dock" }
+  if (-not $qaTarget) {
+    $arias = ($qaInfo.list | ForEach-Object { $_.aria }) -join "; "
+    throw "Expected QA Dummy window on dock (redHwnd=$($qaRed.MainWindowHandle), blueHwnd=$($qaBlue.MainWindowHandle), icons=[$arias])"
+  }
   if (-not $npCheck.icon) { throw "Expected Notepad window enumerated on dock" }
 
   $wglBefore = Invoke-CdpTab 9248 "http://localhost:1420/" 'JSON.stringify(window.__LIQUID_WEBGL_QA__?.getState())' | ConvertFrom-Json
@@ -428,12 +445,18 @@ public class QaDummyForm : Form {
   [void][P3Win]::SetCursorPos(960, 400)
   Send-Cmd '{"forceReducedMotion":null,"themePatch":{"dockEdge":"bottom","motionProfile":"expressive","magnification":1.20}}' 450
   $qa8 = Get-LiveIcon "*QA Window*"
+  if (-not $qa8.icon) { $qa8 = Get-LiveIcon "*qa_dummy_app*" }
   $dockRect2 = $qa8.dock
   [void][P3Win]::SetCursorPos($dockRect2.Left + $qa8.icon.x - 6, $dockRect2.Top + $qa8.icon.y)
   Start-Sleep -Milliseconds 35
   [void][P3Win]::SetCursorPos($dockRect2.Left + $qa8.icon.x, $dockRect2.Top + $qa8.icon.y)
-  Start-Sleep -Milliseconds 540
-  $qaBeforeClose = Invoke-CdpTab 9248 "*window=preview*" 'JSON.stringify(window.__LIQUID_PREVIEW_QA__?.getState())' | ConvertFrom-Json
+  $swOpen8 = [System.Diagnostics.Stopwatch]::StartNew()
+  $qaBeforeClose = $null
+  while ($swOpen8.ElapsedMilliseconds -lt 2500) {
+    $qaBeforeClose = Invoke-CdpTab 9248 "*window=preview*" 'JSON.stringify((() => { const st = window.__LIQUID_PREVIEW_QA__?.getState(); const cnt = document.querySelectorAll(".preview-close-btn").length; return st ? { ...st, btnCount: cnt } : null; })())' | ConvertFrom-Json
+    if ($qaBeforeClose -and $qaBeforeClose.open -and $qaBeforeClose.windowCount -ge 2 -and $qaBeforeClose.btnCount -ge 2) { break }
+    Start-Sleep -Milliseconds 100
+  }
   $targetCloseIdx = 0
   $qaTargetHwnd = [IntPtr]::new([long]$qaBeforeClose.windows[$targetCloseIdx].hwnd)
   $qaSiblingHwnd = [IntPtr]::new([long]$qaBeforeClose.windows[1].hwnd)

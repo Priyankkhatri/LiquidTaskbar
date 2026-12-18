@@ -453,9 +453,9 @@ public class QaDummyForm : Form {
   $swOpen8 = [System.Diagnostics.Stopwatch]::StartNew()
   $qaBeforeClose = $null
   while ($swOpen8.ElapsedMilliseconds -lt 2500) {
-    $qaBeforeClose = Invoke-CdpTab 9248 "*window=preview*" 'JSON.stringify((() => { const st = window.__LIQUID_PREVIEW_QA__?.getState(); const cnt = document.querySelectorAll(".preview-close-btn").length; return st ? { ...st, btnCount: cnt } : null; })())' | ConvertFrom-Json
-    if ($qaBeforeClose -and $qaBeforeClose.open -and $qaBeforeClose.windowCount -ge 2 -and $qaBeforeClose.btnCount -ge 2) { break }
-    Start-Sleep -Milliseconds 100
+    $qaBeforeClose = Invoke-CdpTab 9248 "*window=preview*" 'JSON.stringify((() => { const st = window.__LIQUID_PREVIEW_QA__?.getState(); const btns = document.querySelectorAll(".preview-close-btn"); return st ? { ...st, btnCount: btns.length, btnEnabled: btns.length >= 2 && !btns[0].disabled } : null; })())' | ConvertFrom-Json
+    if ($qaBeforeClose -and $qaBeforeClose.open -and $qaBeforeClose.windowCount -ge 2 -and $qaBeforeClose.btnEnabled) { break }
+    Start-Sleep -Milliseconds 60
   }
   $targetCloseIdx = 0
   $qaTargetHwnd = [IntPtr]::new([long]$qaBeforeClose.windows[$targetCloseIdx].hwnd)

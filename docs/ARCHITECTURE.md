@@ -1,17 +1,19 @@
 # LiquidTaskbar Architecture
 
-## 1. Process & Window Model
-- **Tauri v2 (`wry` + `tao`)** hosts a frameless, transparent WebView2 window (`decorations: false`, `transparent: true`, `alwaysOnTop: true`, `skipTaskbar: true`).
-- `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` keeps the dock out of `Alt+Tab` and prevents clicks from stealing keyboard focus from active applications.
-- `SetWindowRgn` and `SetWindowCompositionAttribute` are intentionally avoided because on Windows 11 they break `wry`'s client-area transparency and cause DWM to paint a non-client caption bar.
+## 1. Process & Window Model (LiquidTaskbar 2.0 Triad)
+- **Tauri v2 (`wry` + `tao`)** hosts one frameless, transparent WebView2 dock window per eligible monitor (`"main"` on primary, `"dock_<label>"` on secondary, `decorations: false`, `transparent: true`, `alwaysOnTop: true`, `skipTaskbar: true`), plus a lazily created, warm-retained `"preview"` window for DWM live window thumbnails.
+- Each monitor's dock window renders **three independent Liquid Glass capsules** (**Left Pill**: WinRT SMTC media + opt-in weather; **Center Pill**: main application dock; **Right Pill**: native Windows network, volume, battery, clock, notifications) separated by `16px` transparent gaps (`triadGeometry.ts`).
+- `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` keeps docks out of `Alt+Tab` and prevents clicks from stealing keyboard focus. Native `SetWindowRgn` union hit-rects (`set_triad_hit_rects` in `win32_shell.rs`) and `DockHookSlot` bounds (`win32_windows.rs`) make the `16px` inter-capsule gaps click-through across WebView2's cross-process `Chrome_RenderWidgetHostHWND`.
 
-## 2. Win32 Shell & Multi-Monitor Safety (`src-tauri/src/win32_shell.rs`, `src-tauri/src/bin/taskbar_watchdog.rs`)
-- **Primary Taskbar:** Hides `Shell_TrayWnd` (`SW_HIDE`) and expands `SPI_SETWORKAREA` to the full monitor bounds in floating mode **without** calling `ABM_SETSTATE(ABS_AUTOHIDE)`, preserving the user's Windows taskbar auto-hide setting. Clean exit recovery uses `RunEvent::Exit`, `TaskbarRestoreGuard` (`Drop`), `SetConsoleCtrlHandler`, and a chained panic hook.
-- **Crash-Safe Fail-Closed Watchdog:** Before hiding `Shell_TrayWnd`, `win32_shell.rs` pre-validates the colocated `taskbar-watchdog.exe` PE32+ header (`MZ`, `PE\0\0`, `AMD64`, `0x020B`, non-DLL) without invoking `CreateProcess`, enables `SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX)` as an OS dialog safeguard, duplicates an inheritable handle (`PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION`), and runs a bounded `1800ms` `--ready-event` handshake (`WaitForMultipleObjects`, with `GetProcessId(handle) == expected_pid` validation in `taskbar_watchdog.rs`). If validation, launch, handshake, or mid-run respawn fails, `Shell_TrayWnd` and `SPI_SETWORKAREA` stay untouched (`get_watchdog_status` Safe Mode; see [WATCHDOG_ARCHITECTURE.md](WATCHDOG_ARCHITECTURE.md)).
-- **Hidden-WebView Wake (`src-tauri/src/lib.rs`):** An edge-triggered Win32 monitor emits `"dock-env-refresh"` whenever fullscreen exits or the cursor reaches the bottom screen edge while `IsWindowVisible` is false, preventing Chromium background timer throttling from stranding the dock after fullscreen/auto-hide.
-- **Secondary Monitor:** `Shell_SecondaryTrayWnd` is explicitly preserved (`SW_SHOWNOACTIVATE`) until a dedicated multi-monitor dock instance is implemented.
-- **Backdrop Sampling:** Uses GDI `StretchBlt` (configurable, selected **`512×48`** production default with 64-bit FNV-1a `frame_hash`) on either the window rect (when `WDA_EXCLUDEFROMCAPTURE` is enabled) or the `14px` strip immediately above the dock (when OBS-visible `WDA_NONE` is active), feeding a single reusable WebGL 1 shader pipeline (`LiquidGlassRenderer`) with automatic Canvas 2D fallback (`LiquidBackdropCanvas`).
+## 2. Win32 Shell, Watchdog & Native Watchers
+- **Taskbar Visibility & Restoration (`src-tauri/src/win32_shell.rs`, `src-tauri/src/bin/taskbar_watchdog.rs`):** Hides `Shell_TrayWnd` and `Shell_SecondaryTrayWnd` only after fail-closed `taskbar-watchdog.exe` PE32+ validation and `--ready-event` handshake succeed, preserving the user's Windows taskbar auto-hide state (`ABM_GETSTATE`). Restores all native taskbars and `SPI_SETWORKAREA` on normal exit (`RunEvent::Exit`, `TaskbarRestoreGuard`, `SetConsoleCtrlHandler`, panic hook) or forced termination (watchdog).
+- **Power / Display / DPI Lifecycle:** `install_window_lifecycle_subclass` handles `WM_POWERBROADCAST`, `WM_DISPLAYCHANGE`, `WM_DPICHANGED`, and `WM_TIMECHANGE`.
+- **Event-Driven Native Watchers:**
+  - `window_intelligence.rs`: WinEvent-driven window tracking with bounded queue coalescing.
+  - `win32_media.rs`: Single process-wide WinRT SMTC MTA watcher (`triad-media-smtc`) with artwork caching.
+  - `win32_triad_system.rs`: Single process-wide MTA watcher (`triad-sys-watcher`) for `IAudioEndpointVolume` / `IMMNotificationClient`, `WlanRegisterNotification`, `NotifyIpInterfaceChange`, and `GetSystemPowerStatus`.
 
-## 3. Hover Physics (`src/components/DockItem.tsx`)
-- Fixed `baseSize × baseSize` layout dimensions (`flex-shrink: 0`) ensure zero sibling displacement or layout reflow.
-- GPU-only `scale` (`1.16x` peak) and `y` (`-3px` peak) transforms anchored at `transformOrigin: "center bottom"`, driven by cosine distance falloff (`108px` radius) and overdamped springs (`stiffness: 420, damping: 38`).
+## 3. Backdrop Capture, WebGL Rendering & Motion
+- **Backdrop Capture (`src-tauri/src/backdrop_capture.rs`):** Dedicated DXGI Desktop Duplication worker (with bounded GDI fallback) per monitor, latest-frame-wins single-slot storage, 24-byte binary IPC (`get_backdrop_binary`), and adaptive idle cadence (`computeBackdropPollIntervalMs`).
+- **WebGL Material (`src/graphics/LiquidGlassRenderer.ts`, `src/components/LiquidGlassSurface.tsx`):** One reusable WebGL 1 context per monitor renders a single shared FBO blur pass and draws all three Triad capsules (`TriadCapsuleDraw[]`) in one frame, with automatic Canvas 2D fallback (`LiquidBackdropCanvas.tsx`).
+- **Motion (`src/motion/`, `src/components/triad/`):** Center dock icons use GPU-only `scale` (`1.16x` peak) and `y` (`-3px` peak) transforms with fixed layout dimensions. Left and Right Triad pills use independent critically damped spring state machines (`useLeftPillDrop`, `useRightPillDrop`) driving GPU `clipPath` + `scaleY` and live WebGL capsule bounds with zero per-frame React state updates.

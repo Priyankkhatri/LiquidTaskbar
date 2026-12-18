@@ -394,6 +394,24 @@ export default function App() {
     };
   }, []);
 
+  const dockHoverLeaveTimerRef = useRef<number | null>(null);
+  const handleStageMouseEnter = useCallback(() => {
+    if (dockHoverLeaveTimerRef.current !== null) {
+      window.clearTimeout(dockHoverLeaveTimerRef.current);
+      dockHoverLeaveTimerRef.current = null;
+    }
+    setIsHoveringDock(true);
+  }, []);
+  const handleStageMouseLeave = useCallback(() => {
+    if (dockHoverLeaveTimerRef.current !== null) {
+      window.clearTimeout(dockHoverLeaveTimerRef.current);
+    }
+    dockHoverLeaveTimerRef.current = window.setTimeout(() => {
+      dockHoverLeaveTimerRef.current = null;
+      setIsHoveringDock(false);
+    }, 180);
+  }, []);
+
   const shouldShowDock = useMemo(() => {
     if (import.meta.env.DEV && qaForceShowDock !== null) return qaForceShowDock;
     if (customizerOpen || ctxMenu || rightPopover !== null || weatherPopoverOpen) return true;
@@ -1051,8 +1069,8 @@ export default function App() {
           width: triadGeometry.windowWidth,
           height: theme.dockHeight,
         }}
-        onMouseEnter={() => setIsHoveringDock(true)}
-        onMouseLeave={() => setIsHoveringDock(false)}
+        onMouseEnter={handleStageMouseEnter}
+        onMouseLeave={handleStageMouseLeave}
       >
         <div
           className="triad-glass-backdrop"

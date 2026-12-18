@@ -144,9 +144,15 @@ export function useRightPillDrop({
           rafRef.current = window.requestAnimationFrame(tick);
         } else {
           springRef.current.value = curTarget;
-          applyDomVisual(curTarget);
+          if (curTarget === 0 && pillElRef.current) {
+            pillElRef.current.style.clipPath = "";
+            pillElRef.current.style.transform = "";
+          } else {
+            applyDomVisual(curTarget);
+          }
           setContentVisible(curTarget === 1);
-          setDropState(curTarget === 1 ? "expanded" : "collapsed");
+          stateRef.current = curTarget === 1 ? "expanded" : "collapsed";
+          setDropState(stateRef.current);
           redrawRef.current();
         }
       };

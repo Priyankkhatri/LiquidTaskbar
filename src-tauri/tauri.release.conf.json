@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "target/release/taskbar-watchdog.exe": "taskbar-watchdog.exe"
+    }
+  }
+}

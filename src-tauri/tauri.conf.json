@@ -36,9 +36,6 @@
       "icons/icon.ico",
       "icons/icon.png"
     ],
-    "resources": {
-      "target/release/taskbar-watchdog.exe": "taskbar-watchdog.exe"
-    },
     "windows": {
       "nsis": {
         "installMode": "currentUser",

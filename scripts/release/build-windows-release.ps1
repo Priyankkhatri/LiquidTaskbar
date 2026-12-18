@@ -46,7 +46,7 @@ $wdExe = Join-Path $RepoRoot "src-tauri\target\release\taskbar-watchdog.exe"
 if (-not (Test-Path $wdExe)) { throw "Missing release taskbar-watchdog.exe at $wdExe" }
 
 Write-Host "[4/5] Building Tauri NSIS installer..."
-& cmd /c "npx tauri build --bundles nsis"
+& cmd /c "npx tauri build --bundles nsis --config src-tauri/tauri.release.conf.json"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $nsisDir = Join-Path $RepoRoot "src-tauri\target\release\bundle\nsis"

@@ -69,6 +69,30 @@ pub fn is_cursor_at_bottom_edge(hwnd: HWND) -> bool {
     unsafe {
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_ok() {
+            if !hwnd.0.is_null() && IsWindowVisible(hwnd).as_bool() {
+                let mut wr = RECT::default();
+                if GetWindowRect(hwnd, &mut wr).is_ok()
+                    && pt.x >= wr.left - 8
+                    && pt.x <= wr.right + 8
+                    && pt.y >= wr.top - 8
+                    && pt.y <= wr.bottom + 8
+                {
+                    return true;
+                }
+                let prev_raw = PREVIEW_HWND_RAW.load(Ordering::SeqCst);
+                let prev = HWND(prev_raw as *mut std::ffi::c_void);
+                if !prev.0.is_null() && IsWindowVisible(prev).as_bool() {
+                    let mut pr = RECT::default();
+                    if GetWindowRect(prev, &mut pr).is_ok()
+                        && pt.x >= pr.left - 8
+                        && pt.x <= pr.right + 8
+                        && pt.y >= pr.top - 8
+                        && pt.y <= pr.bottom + 16
+                    {
+                        return true;
+                    }
+                }
+            }
             let mon = get_monitor_rect_for_hwnd(hwnd);
             if pt.x < mon.left || pt.x > mon.right {
                 return false;

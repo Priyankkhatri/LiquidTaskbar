@@ -396,7 +396,7 @@ export default function App() {
 
   const shouldShowDock = useMemo(() => {
     if (import.meta.env.DEV && qaForceShowDock !== null) return qaForceShowDock;
-    if (customizerOpen || ctxMenu) return true;
+    if (customizerOpen || ctxMenu || rightPopover !== null || weatherPopoverOpen) return true;
     if (theme.hideOnFullscreen && isFullscreen) {
       return cursorAtBottom || isHoveringDock;
     }
@@ -408,6 +408,8 @@ export default function App() {
     qaForceShowDock,
     customizerOpen,
     ctxMenu,
+    rightPopover,
+    weatherPopoverOpen,
     theme.hideOnFullscreen,
     theme.autoHide,
     isFullscreen,
@@ -725,27 +727,11 @@ export default function App() {
     return out;
   }, [triadCapsules, triadGeometry.left, triadGeometry.right, leftDrop, rightDrop]);
 
-  useEffect(() => {
-    invoke("configure_dock", {
-      mode: theme.dockMode,
-      edge: theme.dockEdge,
-      width: triadGeometry.windowWidth,
-      height: windowHeight,
-      dockHeight: theme.dockHeight,
-      marginBottom: nativeTaskbarHidden ? theme.marginBottom : theme.marginBottom + 54,
-    }).catch(() => {});
-  }, [
-    theme.dockMode,
-    theme.dockEdge,
-    theme.dockHeight,
-    theme.marginBottom,
-    nativeTaskbarHidden,
-    triadGeometry.windowWidth,
-    windowHeight,
-  ]);
+  const latestHitRectsRef = useRef<Array<[number, number, number, number]>>([]);
 
   useEffect(() => {
     if (!shouldShowDock) {
+      latestHitRectsRef.current = [];
       invoke("set_triad_hit_rects", { rects: [] }).catch(() => {});
       return;
     }
@@ -791,8 +777,39 @@ export default function App() {
         rects.push([popLeft, 0, popLeft + popW, windowHeight]);
       }
     }
+    latestHitRectsRef.current = rects;
     invoke("set_triad_hit_rects", { rects }).catch(() => {});
   }, [shouldShowDock, triadGeometry, windowHeight, theme.dockHeight, theme.dockEdge, theme.weatherEnabled, customizerOpen, ctxMenu, rightPopover, effectiveRightMode, weatherPopoverOpen, effectiveLeftMode]);
+
+  useEffect(() => {
+    let cancelled = false;
+    invoke("configure_dock", {
+      mode: theme.dockMode,
+      edge: theme.dockEdge,
+      width: triadGeometry.windowWidth,
+      height: windowHeight,
+      dockHeight: theme.dockHeight,
+      marginBottom: nativeTaskbarHidden ? theme.marginBottom : theme.marginBottom + 54,
+    })
+      .then(() => {
+        if (!cancelled && shouldShowDock) {
+          invoke("set_triad_hit_rects", { rects: latestHitRectsRef.current }).catch(() => {});
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    theme.dockMode,
+    theme.dockEdge,
+    theme.dockHeight,
+    theme.marginBottom,
+    nativeTaskbarHidden,
+    triadGeometry.windowWidth,
+    windowHeight,
+    shouldShowDock,
+  ]);
 
   useEffect(() => {
     if (!import.meta.env.DEV) return;
@@ -1034,6 +1051,8 @@ export default function App() {
           width: triadGeometry.windowWidth,
           height: theme.dockHeight,
         }}
+        onMouseEnter={() => setIsHoveringDock(true)}
+        onMouseLeave={() => setIsHoveringDock(false)}
       >
         <div
           className="triad-glass-backdrop"
@@ -1131,7 +1150,6 @@ export default function App() {
             y: shouldShowDock ? 0 : theme.dockEdge === "top" ? -(theme.dockHeight + 20) : theme.dockHeight + 20,
             scale: shouldShowDock ? 1 : 0.94,
           }}
-          onMouseEnter={() => setIsHoveringDock(true)}
           onMouseMove={(e) => {
             const el = e.currentTarget;
             const rect = el.getBoundingClientRect();
@@ -1145,7 +1163,6 @@ export default function App() {
           }}
           onMouseLeave={() => {
             onDockPointerLeave();
-            setIsHoveringDock(false);
           }}
           transition={{
             type: "spring",

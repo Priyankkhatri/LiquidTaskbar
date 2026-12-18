@@ -5,10 +5,15 @@ import { MotionProfile, PreviewWindowInfo } from "../../types";
 
 interface PreviewCardProps {
   win: PreviewWindowInfo;
+  cardIndex?: number;
   singleMode: boolean;
   motionProfile: MotionProfile;
   reducedMotion: boolean;
   interactiveReady: boolean;
+  switchDirection?: -1 | 0 | 1;
+  cardStaggerSec?: number;
+  cardRevealY?: number;
+  cardDurationSec?: number;
   registerSlot: (hwnd: number, el: HTMLDivElement | null) => void;
   onActivate: (hwnd: number) => void;
   onClose: (hwnd: number) => void;
@@ -25,15 +30,24 @@ const CARD_PROFILE_MOTION: Record<
 
 export const PreviewCard = React.memo(function PreviewCard({
   win,
+  cardIndex = 0,
   singleMode,
   motionProfile,
   reducedMotion,
   interactiveReady,
+  switchDirection = 0,
+  cardStaggerSec = 0.024,
+  cardRevealY = 6,
+  cardDurationSec,
   registerSlot,
   onActivate,
   onClose,
 }: PreviewCardProps) {
   const mp = CARD_PROFILE_MOTION[motionProfile] ?? CARD_PROFILE_MOTION.expressive;
+  const enterDelay = reducedMotion ? 0 : Math.min(cardIndex, 4) * cardStaggerSec;
+  const duration = reducedMotion ? 0.1 : (cardDurationSec ?? mp.duration);
+  const slideOffset = reducedMotion || !switchDirection ? 0 : switchDirection * 14;
+  const revealY = reducedMotion ? 0 : cardRevealY;
 
   return (
     <motion.div
@@ -41,6 +55,24 @@ export const PreviewCard = React.memo(function PreviewCard({
       tabIndex={0}
       data-preview-hwnd={win.hwnd}
       className={`preview-card ${singleMode ? "is-single" : ""} ${win.isActive ? "is-active" : ""} ${win.isMinimized ? "is-minimized" : ""}`}
+      initial={
+        reducedMotion
+          ? { opacity: 0 }
+          : { opacity: 0, x: slideOffset, y: revealY, scale: 0.965 }
+      }
+      animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
+      exit={
+        reducedMotion
+          ? { opacity: 0, transition: { duration: 0.08 } }
+          : {
+              opacity: 0,
+              x: -slideOffset * 0.6,
+              y: 4,
+              scale: 0.96,
+              transition: { duration: 0.11, ease: "easeIn" },
+            }
+      }
+      transition={{ duration, delay: enterDelay, ease: "easeOut" }}
       whileHover={
         reducedMotion
           ? undefined
@@ -95,11 +127,7 @@ export const PreviewCard = React.memo(function PreviewCard({
         ref={(el) => registerSlot(win.hwnd, el)}
         data-thumb-slot={win.hwnd}
         className="preview-card-thumb"
-      >
-        <div className="preview-thumb-fallback">
-          {win.isMinimized ? "Minimized preview" : "Live preview"}
-        </div>
-      </div>
+      />
     </motion.div>
   );
 });

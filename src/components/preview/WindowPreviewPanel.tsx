@@ -1,12 +1,14 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { motion } from "framer-motion";
+import { AnimatePresence, motion } from "framer-motion";
 import { AppWindow } from "lucide-react";
 import { PreviewSessionPayload, PreviewSlotSpec } from "../../types";
+import { resolvePreviewBloomSpec } from "../../motion/MotionPresets";
 import { PreviewCard } from "./PreviewCard";
 
 interface Props {
   session: PreviewSessionPayload;
+  webglGlass?: boolean;
   onActivateWindow: (hwnd: number) => void;
   onCloseWindow: (hwnd: number) => void;
   onDismiss: (reason: string) => void;
@@ -14,6 +16,7 @@ interface Props {
 
 export const WindowPreviewPanel: React.FC<Props> = ({
   session,
+  webglGlass = false,
   onActivateWindow,
   onCloseWindow,
   onDismiss,
@@ -50,12 +53,12 @@ export const WindowPreviewPanel: React.FC<Props> = ({
 
         specs.push({
           hwnd: win.hwnd,
-          x: Math.round(r.left + 2),
-          y: Math.round(topClamp + 2),
-          width: Math.max(8, Math.round(r.width - 4)),
-          height: Math.max(8, Math.round(visH - 4)),
+          x: Math.round(r.left + 1),
+          y: Math.round(topClamp + 1),
+          width: Math.max(8, Math.round(r.width - 2)),
+          height: Math.max(8, Math.round(visH - 2)),
           radius: 9,
-          opacity: win.isMinimized ? 236 : 255,
+          opacity: win.isMinimized ? 242 : 255,
         });
       }
       invoke("sync_dwm_preview_slots", {
@@ -77,19 +80,40 @@ export const WindowPreviewPanel: React.FC<Props> = ({
     return () => window.clearTimeout(t);
   }, [session.open, session.processName, session.reducedMotion]);
 
+  const bloom = resolvePreviewBloomSpec(session.motionProfile, session.reducedMotion);
+
   useLayoutEffect(() => {
     if (!session.open) return;
+    if (session.exiting) {
+      syncNativeSlots(0.28);
+      return;
+    }
+    if (bloom.dwmDelayMs > 0 && !session.reducedMotion) {
+      const tFadeIn = window.setTimeout(() => syncNativeSlots(0.72), bloom.dwmDelayMs);
+      const tSettle = window.setTimeout(
+        () => syncNativeSlots(1),
+        bloom.dwmDelayMs + 145,
+      );
+      return () => {
+        window.clearTimeout(tFadeIn);
+        window.clearTimeout(tSettle);
+      };
+    }
     const raf1 = window.requestAnimationFrame(() => syncNativeSlots(1));
-    const raf2 = window.requestAnimationFrame(() => {
-      window.setTimeout(() => syncNativeSlots(1), 40);
-    });
-    const tSettle = window.setTimeout(() => syncNativeSlots(1), 220);
+    const tSettle = window.setTimeout(() => syncNativeSlots(1), 120);
     return () => {
       window.cancelAnimationFrame(raf1);
-      window.cancelAnimationFrame(raf2);
       window.clearTimeout(tSettle);
     };
-  }, [session.open, session.requestId, session.windows, syncNativeSlots]);
+  }, [
+    session.open,
+    session.exiting,
+    session.requestId,
+    session.windows,
+    session.reducedMotion,
+    bloom.dwmDelayMs,
+    syncNativeSlots,
+  ]);
 
   useEffect(() => {
     if (!session.open || session.windows.length === 0) return;
@@ -114,30 +138,44 @@ export const WindowPreviewPanel: React.FC<Props> = ({
 
   const singleMode = session.windows.length === 1;
   const multiGrid = session.windows.length > 4;
-
-  const enterDuration = session.reducedMotion
-    ? 0.11
-    : session.motionProfile === "subtle"
-      ? 0.17
-      : session.motionProfile === "balanced"
-        ? 0.2
-        : 0.22;
+  const ySign = session.isTopEdge ? -1 : 1;
+  const originX = session.originX ?? 50;
+  const originY = session.isTopEdge ? 0 : 100;
 
   return (
     <motion.div
-      className={`window-preview-panel profile-${session.motionProfile} ${session.isLightBackdrop ? "is-light-backdrop" : ""} ${singleMode ? "is-single" : ""}`}
+      className={`window-preview-panel profile-${session.motionProfile} ${webglGlass ? "has-webgl-glass" : "is-css-fallback"} ${session.isLightBackdrop ? "is-light-backdrop" : ""} ${singleMode ? "is-single" : ""} ${session.exiting ? "is-exiting" : ""}`}
+      style={{ transformOrigin: `${originX}% ${originY}%` }}
       initial={
         session.reducedMotion
           ? { opacity: 0 }
-          : { opacity: 0, y: session.isTopEdge ? -8 : 8 }
+          : {
+              opacity: 0,
+              scale: bloom.initialScale,
+              y: ySign * bloom.initialY,
+            }
       }
-      animate={{ opacity: 1, y: 0 }}
+      animate={
+        session.exiting
+          ? session.reducedMotion
+            ? { opacity: 0 }
+            : {
+                opacity: 0,
+                scale: bloom.exitScale,
+                y: ySign * bloom.exitY,
+              }
+          : { opacity: 1, scale: 1, y: 0 }
+      }
       transition={
-        session.reducedMotion
-          ? { duration: enterDuration }
-          : { type: "spring", stiffness: 420, damping: 32, mass: 0.72 }
+        session.exiting
+          ? { duration: bloom.exitMs / 1000, ease: "easeIn" }
+          : bloom.spring
       }
-      onAnimationComplete={() => syncNativeSlots(1)}
+      onAnimationComplete={() => {
+        if (!session.exiting && session.open) {
+          syncNativeSlots(1);
+        }
+      }}
     >
       <div className="preview-panel-specular" />
       <div className="preview-panel-header">
@@ -159,19 +197,26 @@ export const WindowPreviewPanel: React.FC<Props> = ({
         className={`preview-cards-grid ${multiGrid ? "is-wrap" : ""}`}
         onScroll={() => syncNativeSlots(1)}
       >
-        {session.windows.map((w) => (
-          <PreviewCard
-            key={w.hwnd}
-            win={w}
-            singleMode={singleMode}
-            motionProfile={session.motionProfile}
-            reducedMotion={session.reducedMotion}
-            interactiveReady={interactiveReady}
-            registerSlot={registerSlot}
-            onActivate={onActivateWindow}
-            onClose={onCloseWindow}
-          />
-        ))}
+        <AnimatePresence mode="popLayout" initial={false}>
+          {session.windows.map((w, idx) => (
+            <PreviewCard
+              key={`${session.appSwitchKey ?? session.processName}-${w.hwnd}`}
+              win={w}
+              cardIndex={idx}
+              singleMode={singleMode}
+              motionProfile={session.motionProfile}
+              reducedMotion={session.reducedMotion}
+              interactiveReady={interactiveReady && !session.exiting}
+              switchDirection={session.switchDirection}
+              cardStaggerSec={bloom.cardStaggerSec}
+              cardRevealY={bloom.cardRevealY}
+              cardDurationSec={bloom.cardDurationSec}
+              registerSlot={registerSlot}
+              onActivate={onActivateWindow}
+              onClose={onCloseWindow}
+            />
+          ))}
+        </AnimatePresence>
       </div>
     </motion.div>
   );

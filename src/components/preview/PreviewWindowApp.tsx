@@ -1,8 +1,21 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
-import { PreviewSessionPayload } from "../../types";
+import { PreviewSessionPayload, ThemeConfig } from "../../types";
+import { LiquidGlassSurface } from "../LiquidGlassSurface";
 import { WindowPreviewPanel } from "./WindowPreviewPanel";
+
+const DEFAULT_PREVIEW_THEME: Pick<
+  ThemeConfig,
+  "refractionStrength" | "glassOpacity" | "cornerRadius" | "dockHeight" | "dockMode" | "blurMode"
+> = {
+  refractionStrength: 8,
+  glassOpacity: 0.03,
+  cornerRadius: 20,
+  dockHeight: 220,
+  dockMode: "floating",
+  blurMode: "acrylic",
+};
 
 const INITIAL_SESSION: PreviewSessionPayload = {
   open: false,
@@ -18,9 +31,52 @@ const INITIAL_SESSION: PreviewSessionPayload = {
 
 export function PreviewWindowApp() {
   const [session, setSession] = useState<PreviewSessionPayload>(INITIAL_SESSION);
+  const [previewIsLight, setPreviewIsLight] = useState(false);
+  const [webglFallback, setWebglFallback] = useState(false);
   const sessionRef = useRef(session);
   sessionRef.current = session;
   const insideRef = useRef(false);
+  const pointerNormXRef = useRef(0);
+  const hoverMixRef = useRef(0);
+  const shaderRedrawRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    setPreviewIsLight(session.isLightBackdrop);
+  }, [session.requestId, session.isLightBackdrop]);
+
+  const effectiveTheme = useMemo(
+    () => ({
+      refractionStrength: session.theme?.refractionStrength ?? DEFAULT_PREVIEW_THEME.refractionStrength,
+      glassOpacity: session.theme?.glassOpacity ?? DEFAULT_PREVIEW_THEME.glassOpacity,
+      cornerRadius: session.theme?.cornerRadius ?? DEFAULT_PREVIEW_THEME.cornerRadius,
+      dockHeight: DEFAULT_PREVIEW_THEME.dockHeight,
+      dockMode: session.theme?.dockMode ?? DEFAULT_PREVIEW_THEME.dockMode,
+      blurMode: session.theme?.blurMode ?? DEFAULT_PREVIEW_THEME.blurMode,
+    }),
+    [session.theme],
+  );
+
+  const getShaderHoverState = useCallback(
+    () => ({
+      active: hoverMixRef.current > 0.01,
+      normX: pointerNormXRef.current,
+      mix: hoverMixRef.current,
+      intensity: session.motionProfile === "subtle" ? 0.35 : session.motionProfile === "balanced" ? 0.55 : 0.72,
+    }),
+    [session.motionProfile],
+  );
+
+  const handleLumaFlip = useCallback((light: boolean) => {
+    setPreviewIsLight(light);
+  }, []);
+
+  const handleFallback = useCallback(() => {
+    setWebglFallback(true);
+  }, []);
+
+  const handleRegisterRedraw = useCallback((fn: (() => void) | null) => {
+    shaderRedrawRef.current = fn;
+  }, []);
 
   const notifyInside = (next: boolean) => {
     if (insideRef.current === next) return;
@@ -84,38 +140,72 @@ export function PreviewWindowApp() {
     };
   }, []);
 
+  const isVisible = session.open && session.windows.length > 0;
+  const effectiveSession = useMemo(
+    () => ({ ...session, isLightBackdrop: previewIsLight }),
+    [session, previewIsLight],
+  );
+
   return (
     <div
       className="window-preview-shell"
       onMouseEnter={() => {
+        hoverMixRef.current = 0.85;
+        shaderRedrawRef.current?.();
         if (sessionRef.current.open) {
           notifyInside(true);
         }
       }}
-      onMouseMove={() => {
+      onMouseMove={(e) => {
+        const w = Math.max(1, window.innerWidth);
+        pointerNormXRef.current = Math.max(-1, Math.min(1, (e.clientX / w) * 2 - 1));
+        hoverMixRef.current = 0.9;
+        shaderRedrawRef.current?.();
         if (sessionRef.current.open) {
           notifyInside(true);
         }
       }}
       onMouseLeave={() => {
         insideRef.current = false;
+        hoverMixRef.current = 0;
+        shaderRedrawRef.current?.();
         if (sessionRef.current.open) {
           emitTo("main", "preview-pointer", { inside: false }).catch(() => {});
         }
       }}
     >
-      <WindowPreviewPanel
-        session={session}
-        onActivateWindow={(hwnd) => {
-          emitTo("main", "preview-activate-win", { hwnd }).catch(() => {});
-        }}
-        onCloseWindow={(hwnd) => {
-          emitTo("main", "preview-close-win", { hwnd }).catch(() => {});
-        }}
-        onDismiss={(reason) => {
-          emitTo("main", "preview-dismiss", { reason }).catch(() => {});
-        }}
-      />
+      <div
+        className={`preview-glass-frame ${isVisible ? "is-open" : "is-hidden"} ${!webglFallback ? "has-webgl-glass" : "is-css-fallback"}`}
+      >
+        {!webglFallback && (
+          <div className="preview-glass-surface-layer" aria-hidden="true">
+            <LiquidGlassSurface
+              active={isVisible}
+              surfaceKind="preview"
+              theme={effectiveTheme}
+              pointerNormXRef={pointerNormXRef}
+              getShaderHoverState={getShaderHoverState}
+              onRegisterPointerRedraw={handleRegisterRedraw}
+              isLightBackdrop={previewIsLight}
+              onLumaFlip={handleLumaFlip}
+              onFallback={handleFallback}
+            />
+          </div>
+        )}
+        <WindowPreviewPanel
+          session={effectiveSession}
+          webglGlass={!webglFallback}
+          onActivateWindow={(hwnd) => {
+            emitTo("main", "preview-activate-win", { hwnd }).catch(() => {});
+          }}
+          onCloseWindow={(hwnd) => {
+            emitTo("main", "preview-close-win", { hwnd }).catch(() => {});
+          }}
+          onDismiss={(reason) => {
+            emitTo("main", "preview-dismiss", { reason }).catch(() => {});
+          }}
+        />
+      </div>
     </div>
   );
 }

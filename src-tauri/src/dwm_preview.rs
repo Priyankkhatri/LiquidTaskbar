@@ -238,6 +238,14 @@ pub fn get_preview_diagnostics() -> PreviewDiagnostics {
     }
 }
 
+/// Pure testable helper: maps the hovered dock icon center X to a clamped `[12, 88]`
+/// horizontal percentage inside `preview_rc` so Liquid Bloom expands from the icon's true origin.
+pub fn compute_bloom_origin_pct(anchor_center_x: i32, preview_rc: RECT) -> i32 {
+    let w = (preview_rc.right - preview_rc.left).max(1) as f64;
+    let pct = ((anchor_center_x - preview_rc.left) as f64 / w) * 100.0;
+    pct.round().clamp(12.0, 88.0) as i32
+}
+
 /// Pure testable geometry: centers the preview window on the dock icon while clamping
 /// cleanly inside the target monitor's work area (respecting negative virtual coordinates).
 pub fn compute_preview_window_rect(
@@ -314,6 +322,29 @@ pub fn position_preview_window(
     logical_h: i32,
     is_top_edge: bool,
 ) -> Option<RECT> {
+    position_preview_window_with_origin(
+        dock_hwnd,
+        preview_hwnd,
+        rel_icon_center_x,
+        rel_dock_top,
+        rel_dock_bottom,
+        logical_w,
+        logical_h,
+        is_top_edge,
+    )
+    .map(|(rc, _)| rc)
+}
+
+pub fn position_preview_window_with_origin(
+    dock_hwnd: HWND,
+    preview_hwnd: HWND,
+    rel_icon_center_x: f64,
+    rel_dock_top: f64,
+    rel_dock_bottom: f64,
+    logical_w: i32,
+    logical_h: i32,
+    is_top_edge: bool,
+) -> Option<(RECT, i32)> {
     if preview_hwnd.0.is_null() {
         return None;
     }
@@ -382,7 +413,8 @@ pub fn position_preview_window(
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         crate::win32_windows::sync_preview_outside_click_bounds(preview_hwnd);
-        Some(rc)
+        let origin_pct = compute_bloom_origin_pct(anchor_x, rc);
+        Some((rc, origin_pct))
     }
 }
 

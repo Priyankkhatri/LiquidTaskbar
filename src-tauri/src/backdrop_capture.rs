@@ -822,6 +822,20 @@ pub fn ensure_worker_started(hwnd: HWND) {
     }
 }
 
+pub fn deactivate_target_hwnd(hwnd: HWND) {
+    let raw = hwnd.0 as isize;
+    if raw == 0 {
+        return;
+    }
+    if let Ok(mut map) = target_slots().lock() {
+        if let Some(slot) = map.get_mut(&raw) {
+            slot.last_poll_ms = 0;
+            slot.last_hash = 0;
+            slot.latest = None;
+        }
+    }
+}
+
 pub fn signal_stop_worker() {
     ACTIVE_REQUESTED.store(false, Ordering::SeqCst);
     let (lock, cvar) = wake_pair();
@@ -951,7 +965,7 @@ fn worker_loop() {
         }
 
         let multi_target = active_targets.len() > 1;
-        let (dst_w, dst_h, phys_dock_h, is_top, exclude_cap) = win32_shell::get_backdrop_config();
+        let (base_dst_w, base_dst_h, phys_dock_h, is_top, exclude_cap) = win32_shell::get_backdrop_config();
         let mut any_updated = false;
 
         for &raw in &active_targets {
@@ -965,8 +979,17 @@ fn worker_loop() {
             }
             let mon = win32_shell::get_monitor_rect_for_hwnd(hwnd);
             let mon_key = (mon.left, mon.top, mon.right, mon.bottom);
-            let (sx, sy, sw, sh) =
-                win32_shell::compute_backdrop_capture_rect(wr, mon, phys_dock_h, is_top, exclude_cap);
+            let is_preview = win32_shell::is_preview_hwnd(hwnd);
+            let (dst_w, dst_h) = if is_preview {
+                (256_i32, 128_i32)
+            } else {
+                (base_dst_w, base_dst_h)
+            };
+            let (sx, sy, sw, sh) = if is_preview {
+                win32_shell::compute_preview_backdrop_capture_rect(wr, mon, exclude_cap)
+            } else {
+                win32_shell::compute_backdrop_capture_rect(wr, mon, phys_dock_h, is_top, exclude_cap)
+            };
             let roi = (sx, sy, sw, sh, exclude_cap);
 
             let (prev_hash, prev_roi, prev_dims) = target_slots()
@@ -1110,12 +1133,21 @@ pub fn get_backdrop_binary_packet(hwnd: HWND, last_seq: u64) -> Vec<u8> {
 
     // Very first call before the background thread publishes its initial frame:
     // perform one immediate cached GDI capture so frame 0 renders without delay.
-    let (dst_w, dst_h, phys_dock_h, is_top, exclude_cap) = win32_shell::get_backdrop_config();
+    let (base_dst_w, base_dst_h, phys_dock_h, is_top, exclude_cap) = win32_shell::get_backdrop_config();
+    let is_preview = win32_shell::is_preview_hwnd(hwnd);
+    let (dst_w, dst_h) = if is_preview {
+        (256_i32, 128_i32)
+    } else {
+        (base_dst_w, base_dst_h)
+    };
     let mut wr = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok() && wr.right > wr.left && wr.bottom > wr.top {
         let mon = win32_shell::get_monitor_rect_for_hwnd(hwnd);
-        let (sx, sy, sw, sh) =
-            win32_shell::compute_backdrop_capture_rect(wr, mon, phys_dock_h, is_top, exclude_cap);
+        let (sx, sy, sw, sh) = if is_preview {
+            win32_shell::compute_preview_backdrop_capture_rect(wr, mon, exclude_cap)
+        } else {
+            win32_shell::compute_backdrop_capture_rect(wr, mon, phys_dock_h, is_top, exclude_cap)
+        };
         let t0 = Instant::now();
         let mut gdi = GdiCachedCapturer::new();
         let mut rgba = Vec::with_capacity((dst_w * dst_h * 4) as usize);

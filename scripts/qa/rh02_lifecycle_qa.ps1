@@ -79,7 +79,8 @@ $tray2 = [Rh02Win]::FindWindow("Shell_SecondaryTrayWnd", $null)
 $waBefore = [Rh02Win]::GetWorkArea()
 $abmBefore = [Rh02Win]::GetAbmState()
 
-function Wait-Docks([uint32]$procId, [int]$expected = 2, [int]$timeoutMs = 15000) {
+$expectedDocks = [Math]::Max(1, [System.Windows.Forms.Screen]::AllScreens.Count)
+function Wait-Docks([uint32]$procId, [int]$expected = 1, [int]$timeoutMs = 15000) {
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
     $d = [Rh02Win]::FindDocks($procId)
@@ -93,7 +94,7 @@ $p1 = $null; $p2 = $null; $p3 = $null; $p4 = $null
 try {
   # 1. Normal Startup & Clean Exit
   $p1 = Start-Process $relExe -WorkingDirectory "D:\LiquidTaskbar" -PassThru
-  $d1 = Wait-Docks ([uint32]$p1.Id) 2 15000
+  $d1 = Wait-Docks ([uint32]$p1.Id) $expectedDocks 15000
   Start-Sleep -Milliseconds 400
   $wd1 = @(Get-Process -Name "taskbar-watchdog" -ErrorAction SilentlyContinue).Count
   $t1VisActive = [Rh02Win]::IsWindowVisible($tray1)
@@ -103,14 +104,14 @@ try {
   Start-Sleep -Milliseconds 500
   $wa1 = [Rh02Win]::GetWorkArea()
   $wd1After = @(Get-Process -Name "taskbar-watchdog" -ErrorAction SilentlyContinue).Count
-  if (-not $exited1 -or -not [Rh02Win]::IsWindowVisible($tray1) -or -not [Rh02Win]::IsWindowVisible($tray2) -or $wd1After -ne 0) {
+  if (-not $exited1 -or -not [Rh02Win]::IsWindowVisible($tray1) -or ($expectedDocks -gt 1 -and -not [Rh02Win]::IsWindowVisible($tray2)) -or $wd1After -ne 0) {
     throw "Test 1 Normal Exit failed: exited=$exited1 t1=$([Rh02Win]::IsWindowVisible($tray1)) t2=$([Rh02Win]::IsWindowVisible($tray2)) wdAfter=$wd1After"
   }
   Write-Output "RH02_TEST1_NORMAL: pid=$($p1.Id) docks=$($d1.Count) wdActive=$wd1 tActive=($t1VisActive,$t2VisActive) exited=$exited1 waRestored=$($wa1.Bottom -eq $waBefore.Bottom) wdOrphans=$wd1After"
 
   # 2. Single-Instance Enforcement (Release ignores --allow-multi-instance too)
   $p2 = Start-Process $relExe -WorkingDirectory "D:\LiquidTaskbar" -PassThru
-  $d2 = Wait-Docks ([uint32]$p2.Id) 2 15000
+  $d2 = Wait-Docks ([uint32]$p2.Id) $expectedDocks 15000
   Start-Sleep -Milliseconds 300
   $dup = Start-Process $relExe -ArgumentList "--allow-multi-instance" -WorkingDirectory "D:\LiquidTaskbar" -PassThru
   $dupExited = $dup.WaitForExit(5000)
@@ -127,7 +128,7 @@ try {
   $null = $p2.WaitForExit(3000)
   $recovered = $false
   while ($swCrash.ElapsedMilliseconds -lt 4000) {
-    if ([Rh02Win]::IsWindowVisible($tray1) -and [Rh02Win]::IsWindowVisible($tray2)) {
+    if ([Rh02Win]::IsWindowVisible($tray1) -and ($expectedDocks -le 1 -or [Rh02Win]::IsWindowVisible($tray2))) {
       $wdRem = @(Get-Process -Name "taskbar-watchdog" -ErrorAction SilentlyContinue).Count
       if ($wdRem -eq 0) { $recovered = $true; break }
     }
@@ -138,7 +139,7 @@ try {
 
   # Relaunch after abnormal termination
   $p3 = Start-Process $relExe -WorkingDirectory "D:\LiquidTaskbar" -PassThru
-  $d3 = Wait-Docks ([uint32]$p3.Id) 2 15000
+  $d3 = Wait-Docks ([uint32]$p3.Id) $expectedDocks 15000
   Write-Output "RH02_TEST3_CRASH_RELAUNCH: recoveredMs=$($swCrash.ElapsedMilliseconds) waRestored=$($waCrash.Bottom -eq $waBefore.Bottom) relaunchPid=$($p3.Id) relaunchDocks=$($d3.Count)"
 
   # 4. Secondary Monitor Resolution Change & Restore while active

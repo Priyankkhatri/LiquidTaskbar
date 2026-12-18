@@ -33,6 +33,10 @@ export interface ThemeConfig {
   springStiffness: number;
   springDamping: number;
   refractionStrength: number;
+  weatherEnabled: boolean;
+  weatherLocation: string;
+  leftPillPinned: boolean;
+  rightPillPinned: boolean;
 }
 
 export interface DockAppItem {
@@ -82,8 +86,17 @@ export interface PreviewSlotSpec {
   opacity?: number;
 }
 
+export interface PreviewThemeConfig {
+  refractionStrength: number;
+  glassOpacity: number;
+  cornerRadius: number;
+  dockMode: DockMode;
+  blurMode: BlurMode;
+}
+
 export interface PreviewSessionPayload {
   open: boolean;
+  exiting?: boolean;
   requestId: number;
   appTitle: string;
   processName: string;
@@ -93,6 +106,10 @@ export interface PreviewSessionPayload {
   reducedMotion: boolean;
   isLightBackdrop: boolean;
   isTopEdge: boolean;
+  originX?: number;
+  switchDirection?: -1 | 0 | 1;
+  appSwitchKey?: string;
+  theme?: PreviewThemeConfig;
 }
 
 export interface PreviewDiagnostics {
@@ -191,4 +208,8 @@ export const DEFAULT_THEME: ThemeConfig = {
   springStiffness: 420,
   springDamping: 38,
   refractionStrength: 6,
+  weatherEnabled: false,
+  weatherLocation: "",
+  leftPillPinned: false,
+  rightPillPinned: false,
 };

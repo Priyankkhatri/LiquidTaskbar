@@ -34,6 +34,10 @@ export function sanitizeThemeConfig(candidate: ThemeConfig, defaults: ThemeConfi
     springStiffness: clampNum(candidate.springStiffness, 120, 900, defaults.springStiffness),
     springDamping: clampNum(candidate.springDamping, 10, 90, defaults.springDamping),
     refractionStrength: clampNum(candidate.refractionStrength, 0, 20, defaults.refractionStrength),
+    weatherEnabled: typeof candidate.weatherEnabled === "boolean" ? candidate.weatherEnabled : defaults.weatherEnabled,
+    weatherLocation: typeof candidate.weatherLocation === "string" ? candidate.weatherLocation.slice(0, 80) : defaults.weatherLocation,
+    leftPillPinned: typeof candidate.leftPillPinned === "boolean" ? candidate.leftPillPinned : defaults.leftPillPinned,
+    rightPillPinned: typeof candidate.rightPillPinned === "boolean" ? candidate.rightPillPinned : defaults.rightPillPinned,
   };
 }
 

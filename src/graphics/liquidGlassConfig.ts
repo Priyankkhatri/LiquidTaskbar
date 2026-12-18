@@ -72,6 +72,7 @@ export const DOCK_GLASS_DEFAULTS: LiquidGlassShaderConfig = {
 export interface DockShaderBuildOptions {
   veilAlphaOverride?: number | null;
   blurModeOverride?: BlurMode | null;
+  surfaceKind?: "dock" | "preview";
 }
 
 /**
@@ -83,17 +84,30 @@ export function buildDockShaderConfig(
   isLightBackdrop: boolean,
   options: DockShaderBuildOptions = {},
 ): LiquidGlassShaderConfig {
-  const radius = theme.dockMode === "appbar" ? 0 : theme.cornerRadius;
-  const bevelDepth = Math.max(8, Math.min(13, theme.dockHeight * 0.19));
+  const isPreview = options.surfaceKind === "preview";
+  const radius = isPreview
+    ? 20
+    : theme.dockMode === "appbar"
+      ? 0
+      : theme.cornerRadius;
+  const bevelDepth = isPreview
+    ? DOCK_GLASS_DEFAULTS.zRadius
+    : Math.max(8, Math.min(13, theme.dockHeight * 0.19));
   const refractScale = Math.max(0, Math.min(1.5, theme.refractionStrength / 9.2));
 
   const effectiveBlurMode: BlurMode = options.blurModeOverride ?? theme.blurMode;
   const blurProfile = BLUR_PROFILES[effectiveBlurMode] ?? BLUR_PROFILES.acrylic;
 
-  // Phase 2 calibrated adaptive veil: spatially concentrated in frosted core via FS_GLASS,
-  // keeping curved outer meniscus jewel-clear while preserving readable center contrast.
-  const baseVeil = isLightBackdrop ? 0.13 : 0.14;
-  const computedVeil = Math.min(0.54, baseVeil + theme.glassOpacity * 0.45);
+  // Phase 2 / Bug 01B calibrated adaptive veil:
+  // Smoked Liquid Glass preview dampens extreme wallpaper chroma while retaining subtle environmental cues.
+  const baseVeil = isPreview
+    ? isLightBackdrop
+      ? 0.44
+      : 0.50
+    : isLightBackdrop
+      ? 0.13
+      : 0.14;
+  const computedVeil = Math.min(isPreview ? 0.70 : 0.54, baseVeil + theme.glassOpacity * (isPreview ? 0.30 : 0.45));
   const veilAlpha =
     options.veilAlphaOverride !== undefined && options.veilAlphaOverride !== null
       ? Math.max(0, Math.min(0.92, options.veilAlphaOverride))
@@ -103,15 +117,29 @@ export function buildDockShaderConfig(
     ...DOCK_GLASS_DEFAULTS,
     cornerRadius: radius,
     zRadius: bevelDepth,
-    refraction: DOCK_GLASS_DEFAULTS.refraction * refractScale,
-    chromAberration: DOCK_GLASS_DEFAULTS.chromAberration * Math.max(0.35, refractScale * 0.85),
-    blurAmount: blurProfile.blurAmount,
-    blurIterations: blurProfile.blurIterations,
-    veilColor: isLightBackdrop ? [0.96, 0.975, 0.99] : [0.02, 0.03, 0.05],
+    refraction: DOCK_GLASS_DEFAULTS.refraction * refractScale * (isPreview ? 0.65 : 1.0),
+    chromAberration: DOCK_GLASS_DEFAULTS.chromAberration * Math.max(0.35, refractScale * 0.85) * (isPreview ? 0.45 : 1.0),
+    blurAmount:
+      isPreview && blurProfile.blurIterations > 0
+        ? Math.min(0.92, blurProfile.blurAmount + 0.26)
+        : blurProfile.blurAmount,
+    blurIterations:
+      isPreview && blurProfile.blurIterations > 0
+        ? Math.min(6, blurProfile.blurIterations + 1)
+        : blurProfile.blurIterations,
+    saturation: isPreview ? -0.44 : DOCK_GLASS_DEFAULTS.saturation,
+    tintStrength: isPreview ? 0.035 : DOCK_GLASS_DEFAULTS.tintStrength,
+    centerPull: isPreview ? 0.18 : DOCK_GLASS_DEFAULTS.centerPull,
+    edgeSharpness: isPreview ? 0.18 : DOCK_GLASS_DEFAULTS.edgeSharpness,
+    veilColor: isLightBackdrop
+      ? [0.955, 0.968, 0.985]
+      : isPreview
+        ? [0.026, 0.033, 0.048]
+        : [0.02, 0.03, 0.05],
     veilAlpha,
-    edgeHighlight: isLightBackdrop ? 0.085 : 0.105,
-    fresnel: isLightBackdrop ? 0.58 : 0.82,
-    specular: isLightBackdrop ? 0.13 : 0.18,
-    brightness: isLightBackdrop ? 0.01 : -0.005,
+    edgeHighlight: isPreview ? (isLightBackdrop ? 0.072 : 0.092) : (isLightBackdrop ? 0.085 : 0.105),
+    fresnel: isPreview ? (isLightBackdrop ? 0.46 : 0.68) : (isLightBackdrop ? 0.58 : 0.82),
+    specular: isPreview ? (isLightBackdrop ? 0.095 : 0.125) : (isLightBackdrop ? 0.13 : 0.18),
+    brightness: isPreview ? (isLightBackdrop ? 0.0 : -0.04) : (isLightBackdrop ? 0.01 : -0.005),
   };
 }

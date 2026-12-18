@@ -31,6 +31,16 @@ interface FBOSet {
 
 type UniformMap = Record<string, WebGLUniformLocation | null>;
 
+export interface TriadCapsuleDraw {
+  centerX: number;
+  centerY: number;
+  width: number;
+  height: number;
+  radius: number;
+  hoverMix?: number;
+  pointerX?: number;
+}
+
 export interface RenderFrameTimings {
   submitUploadUs: number;
   submitBlurUs: number;
@@ -190,6 +200,7 @@ export class LiquidGlassRenderer {
     pointerNormX?: number;
     hoverMix?: number;
     hoverIntensity?: number;
+    capsules?: TriadCapsuleDraw[];
   }): RenderFrameTimings | null {
     if (this.contextLost) return null;
     const tStart = performance.now();
@@ -369,11 +380,23 @@ export class LiquidGlassRenderer {
       config.veilColor[2],
     );
     gl.uniform1f(this.glassU.u_veilAlpha, config.veilAlpha);
-    gl.uniform1f(this.glassU.u_pointerX, pointerX);
-    gl.uniform1f(this.glassU.u_hoverMix, hoverMix);
     gl.uniform1f(this.glassU.u_hoverIntensity, hoverIntensity);
 
-    this.drawQuad(this.glassP, this.panelBuf);
+    if (params.capsules && params.capsules.length > 0) {
+      for (const cap of params.capsules) {
+        if (cap.width <= 0 || cap.height <= 0) continue;
+        gl.uniform2f(this.glassU.u_center, cap.centerX * dpr, cap.centerY * dpr);
+        gl.uniform2f(this.glassU.u_size, cap.width * dpr, cap.height * dpr);
+        gl.uniform1f(this.glassU.u_radius, cap.radius * dpr);
+        gl.uniform1f(this.glassU.u_pointerX, cap.pointerX ?? pointerX);
+        gl.uniform1f(this.glassU.u_hoverMix, cap.hoverMix ?? hoverMix);
+        this.drawQuad(this.glassP, this.panelBuf);
+      }
+    } else {
+      gl.uniform1f(this.glassU.u_pointerX, pointerX);
+      gl.uniform1f(this.glassU.u_hoverMix, hoverMix);
+      this.drawQuad(this.glassP, this.panelBuf);
+    }
     gl.disable(gl.BLEND);
     this.endGpuTimer(activeQuery);
     const submitShaderUs = (performance.now() - tShader) * 1000;

@@ -1,7 +1,11 @@
 import { useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { buildDockShaderConfig } from "../graphics/liquidGlassConfig";
-import { LiquidGlassRenderer, RenderFrameTimings } from "../graphics/LiquidGlassRenderer";
+import {
+  LiquidGlassRenderer,
+  RenderFrameTimings,
+  TriadCapsuleDraw,
+} from "../graphics/LiquidGlassRenderer";
 import type { ShaderHoverState } from "../motion/AnimationController";
 import { BlurMode, ThemeConfig } from "../types";
 import { parseBackdropBinaryPacket } from "../utils/backdropBinary";
@@ -32,6 +36,9 @@ interface Props {
   pointerNormXRef?: { current: number };
   getShaderHoverState?: () => ShaderHoverState;
   onRegisterPointerRedraw?: (redraw: (() => void) | null) => void;
+  surfaceKind?: "dock" | "preview";
+  capsules?: TriadCapsuleDraw[];
+  getDynamicCapsules?: () => TriadCapsuleDraw[] | null;
   veilAlphaOverride?: number | null;
   blurModeOverride?: BlurMode | null;
   contextLostHidden?: boolean;
@@ -69,6 +76,9 @@ export function LiquidGlassSurface({
   pointerNormXRef,
   getShaderHoverState,
   onRegisterPointerRedraw,
+  surfaceKind = "dock",
+  capsules,
+  getDynamicCapsules,
   veilAlphaOverride,
   blurModeOverride,
   contextLostHidden = false,
@@ -89,7 +99,11 @@ export function LiquidGlassSurface({
   const activeRef = useRef(active);
   const themeRef = useRef(theme);
   const pointerRef = useRef(pointerNormX);
-  const overridesRef = useRef({ veilAlphaOverride, blurModeOverride });
+  const capsulesRef = useRef(capsules);
+  capsulesRef.current = capsules;
+  const getDynamicCapsulesRef = useRef(getDynamicCapsules);
+  getDynamicCapsulesRef.current = getDynamicCapsules;
+  const overridesRef = useRef({ veilAlphaOverride, blurModeOverride, surfaceKind });
   const callbacksRef = useRef({
     onLumaFlip,
     onSampleTiming,
@@ -135,7 +149,7 @@ export function LiquidGlassSurface({
   activeRef.current = active;
   themeRef.current = theme;
   pointerRef.current = pointerNormXRef ? pointerNormXRef.current : pointerNormX;
-  overridesRef.current = { veilAlphaOverride, blurModeOverride };
+  overridesRef.current = { veilAlphaOverride, blurModeOverride, surfaceKind };
   callbacksRef.current = {
     onLumaFlip,
     onSampleTiming,
@@ -159,6 +173,7 @@ export function LiquidGlassSurface({
     const shaderCfg = buildDockShaderConfig(themeRef.current, isLightRef.current, {
       veilAlphaOverride: overridesRef.current.veilAlphaOverride,
       blurModeOverride: overridesRef.current.blurModeOverride,
+      surfaceKind: overridesRef.current.surfaceKind,
     });
 
     const hoverState = callbacksRef.current.getShaderHoverState?.();
@@ -175,6 +190,7 @@ export function LiquidGlassSurface({
       pointerNormX: pNorm,
       hoverMix: hoverState ? hoverState.mix : 0,
       hoverIntensity: hoverState ? hoverState.intensity : 0.55,
+      capsules: getDynamicCapsulesRef.current?.() ?? capsulesRef.current,
     });
     if (timings) {
       callbacksRef.current.onRenderStats?.({
@@ -301,6 +317,7 @@ export function LiquidGlassSurface({
     veilAlphaOverride,
     blurModeOverride,
     pointerNormX,
+    capsules,
   ]);
 
   // Vsync-paced (requestAnimationFrame) binary backdrop acquisition with adaptive idle backoff

@@ -4,12 +4,16 @@ import { parseBackdropBinaryPacket } from "../utils/backdropBinary";
 import { computeBackdropPollIntervalMs } from "../utils/backdropCadence";
 import { buildLensLut } from "../utils/lensLut";
 
+import { TriadCapsuleDraw } from "../graphics/LiquidGlassRenderer";
+
 interface Props {
   active: boolean;
   refractionStrength: number;
   glassOpacity: number;
   borderRadius: number;
   isLightBackdrop: boolean;
+  capsules?: TriadCapsuleDraw[];
+  getDynamicCapsules?: () => TriadCapsuleDraw[] | null;
   onLumaFlip: (isLightBackdrop: boolean) => void;
   onSampleTiming?: (captureUs: number) => void;
 }
@@ -20,6 +24,8 @@ export function LiquidBackdropCanvas({
   glassOpacity,
   borderRadius,
   isLightBackdrop,
+  capsules,
+  getDynamicCapsules,
   onLumaFlip,
   onSampleTiming,
 }: Props) {
@@ -37,6 +43,10 @@ export function LiquidBackdropCanvas({
   const lastCompositeRef = useRef<{ seq: number; strength: number; cw: number; ch: number } | null>(null);
   const isLightRef = useRef(isLightBackdrop);
   isLightRef.current = isLightBackdrop;
+  const capsulesRef = useRef(capsules);
+  capsulesRef.current = capsules;
+  const getDynamicCapsulesRef = useRef(getDynamicCapsules);
+  getDynamicCapsulesRef.current = getDynamicCapsules;
   const callbacksRef = useRef({ onLumaFlip, onSampleTiming });
   callbacksRef.current = { onLumaFlip, onSampleTiming };
 
@@ -108,6 +118,24 @@ export function LiquidBackdropCanvas({
 
       ctx.save();
       ctx.clearRect(0, 0, cw, ch);
+
+      const caps = getDynamicCapsulesRef.current?.() ?? capsulesRef.current;
+      if (caps && caps.length > 0) {
+        ctx.beginPath();
+        for (const cap of caps) {
+          if (cap.width <= 0 || cap.height <= 0) continue;
+          const x = cap.centerX - cap.width * 0.5;
+          const y = cap.centerY - cap.height * 0.5;
+          const r = Math.min(cap.radius, cap.width * 0.5, cap.height * 0.5);
+          ctx.moveTo(x + r, y);
+          ctx.arcTo(x + cap.width, y, x + cap.width, y + cap.height, r);
+          ctx.arcTo(x + cap.width, y + cap.height, x, y + cap.height, r);
+          ctx.arcTo(x, y + cap.height, x, y, r);
+          ctx.arcTo(x, y, x + cap.width, y, r);
+          ctx.closePath();
+        }
+        ctx.clip();
+      }
 
       // 1. Spatially varying core diffusion (14px preserves optical depth & reduces bright cloudiness without increasing opacity)
       ctx.globalAlpha = 1.0;

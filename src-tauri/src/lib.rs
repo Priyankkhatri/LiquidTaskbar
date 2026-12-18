@@ -1,8 +1,10 @@
 mod backdrop_capture;
 mod dwm_preview;
 mod utils;
+mod win32_media;
 mod win32_shell;
 mod win32_system;
+mod win32_triad_system;
 mod win32_windows;
 mod window_intelligence;
 
@@ -79,6 +81,22 @@ fn configure_dock(
             dock_height.unwrap_or(height),
             margin_bottom,
         );
+    }
+}
+
+#[tauri::command]
+fn set_triad_hit_rects(window: tauri::WebviewWindow, rects: Vec<[i32; 4]>) {
+    if let Ok(h) = window.hwnd() {
+        win32_shell::set_triad_hit_rects(HWND(h.0), &rects);
+    }
+}
+
+#[tauri::command]
+fn get_monitor_logical_size(window: tauri::WebviewWindow) -> [i32; 2] {
+    if let Ok(h) = window.hwnd() {
+        win32_shell::get_monitor_logical_size(HWND(h.0))
+    } else {
+        [1920, 1080]
     }
 }
 
@@ -234,6 +252,7 @@ fn ensure_preview_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow>
 
     if let Ok(h) = pw.hwnd() {
         let phwnd = HWND(h.0);
+        win32_shell::set_preview_hwnd_raw(phwnd);
         win32_shell::apply_toolwindow_style(phwnd);
         let exclude_cap = win32_shell::get_backdrop_config().4;
         win32_shell::sync_hwnd_capture_affinity(phwnd, exclude_cap);
@@ -259,7 +278,7 @@ async fn position_and_show_preview_window(
     width: i32,
     height: i32,
     is_top_edge: bool,
-) -> Option<[i32; 4]> {
+) -> Option<[i32; 5]> {
     let dock_hwnd_raw = window
         .hwnd()
         .ok()
@@ -271,7 +290,7 @@ async fn position_and_show_preview_window(
         let dock_hwnd = HWND(dock_hwnd_raw as *mut std::ffi::c_void);
         let preview_win = ensure_preview_window(&app)?;
         let preview_hwnd = preview_win.hwnd().ok().map(|h| HWND(h.0))?;
-        let rect = dwm_preview::position_preview_window(
+        let rect = dwm_preview::position_preview_window_with_origin(
             dock_hwnd,
             preview_hwnd,
             rel_icon_center_x,
@@ -281,7 +300,7 @@ async fn position_and_show_preview_window(
             height,
             is_top_edge,
         )
-        .map(|r| [r.left, r.top, r.right, r.bottom]);
+        .map(|(r, origin_pct)| [r.left, r.top, r.right, r.bottom, origin_pct]);
         let _ = preview_win.show();
         dwm_preview::mark_preview_stage("window_shown");
         rect
@@ -310,6 +329,7 @@ fn sync_dwm_preview_slots(
 fn hide_window_previews(app: tauri::AppHandle) {
     clear_cached_preview_session();
     let preview_hwnd = get_preview_hwnd(&app).unwrap_or(HWND(std::ptr::null_mut()));
+    backdrop_capture::deactivate_target_hwnd(preview_hwnd);
     dwm_preview::hide_preview_host(preview_hwnd);
     if let Some(pw) = app.get_webview_window("preview") {
         let _ = pw.hide();
@@ -322,6 +342,7 @@ fn activate_preview_window(app: tauri::AppHandle, hwnd: isize) -> bool {
     if ok {
         clear_cached_preview_session();
         let preview_hwnd = get_preview_hwnd(&app).unwrap_or(HWND(std::ptr::null_mut()));
+        backdrop_capture::deactivate_target_hwnd(preview_hwnd);
         dwm_preview::hide_preview_host(preview_hwnd);
         if let Some(pw) = app.get_webview_window("preview") {
             let _ = pw.hide();
@@ -363,6 +384,27 @@ async fn get_system_status() -> win32_system::SystemStatus {
 }
 
 #[tauri::command]
+async fn get_triad_system_status() -> win32_triad_system::TriadSystemStatus {
+    tauri::async_runtime::spawn_blocking(win32_triad_system::get_triad_system_status)
+        .await
+        .unwrap_or_else(|_| win32_triad_system::get_triad_system_status())
+}
+
+#[tauri::command]
+async fn set_triad_volume(percent: u8) -> bool {
+    tauri::async_runtime::spawn_blocking(move || win32_triad_system::set_triad_volume(percent))
+        .await
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+async fn set_triad_mute(muted: bool) -> bool {
+    tauri::async_runtime::spawn_blocking(move || win32_triad_system::set_triad_mute(muted))
+        .await
+        .unwrap_or(false)
+}
+
+#[tauri::command]
 fn toggle_mute() {
     win32_system::toggle_mute();
 }
@@ -395,6 +437,34 @@ fn show_desktop() {
 #[tauri::command]
 fn media_control(action: String) {
     win32_system::media_action(&action);
+}
+
+#[tauri::command]
+async fn get_media_session() -> win32_media::TriadMediaState {
+    tauri::async_runtime::spawn_blocking(win32_media::get_media_session)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn media_play_pause() -> bool {
+    tauri::async_runtime::spawn_blocking(|| win32_media::invoke_media_command("play_pause"))
+        .await
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+async fn media_next() -> bool {
+    tauri::async_runtime::spawn_blocking(|| win32_media::invoke_media_command("next"))
+        .await
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+async fn media_previous() -> bool {
+    tauri::async_runtime::spawn_blocking(|| win32_media::invoke_media_command("prev"))
+        .await
+        .unwrap_or(false)
 }
 
 #[tauri::command]
@@ -626,6 +696,7 @@ fn reconcile_secondary_docks(app: &tauri::AppHandle) {
                         bottom: m.top + m.height,
                     };
                     win32_shell::register_dock_instance(shwnd, &m.dock_label, &m.device_name, false, mon_rect);
+                    win32_shell::install_window_lifecycle_subclass(shwnd, app.clone());
                     win32_shell::position_dock(shwnd, "floating", "bottom", 760, 62, 62, 10);
                     // Only hide secondary native taskbar AFTER replacement dock is built & registered,
                     // and only when watchdog-protected native hiding is active.
@@ -675,6 +746,8 @@ pub fn run() {
             get_window_intel_diag,
             report_frontend_error,
             configure_dock,
+            set_triad_hit_rects,
+            get_monitor_logical_size,
             set_dock_visible,
             get_dock_environment,
             activate_window,
@@ -696,6 +769,9 @@ pub fn run() {
             launch_app,
             open_start_menu,
             get_system_status,
+            get_triad_system_status,
+            set_triad_volume,
+            set_triad_mute,
             toggle_mute,
             open_quick_settings,
             open_notifications,
@@ -703,6 +779,10 @@ pub fn run() {
             open_task_view,
             show_desktop,
             media_control,
+            get_media_session,
+            media_play_pause,
+            media_next,
+            media_previous,
             get_backdrop_sample,
             get_backdrop_binary,
             get_backdrop_diag,
@@ -754,6 +834,9 @@ pub fn run() {
                 win32_shell::start_tray_guard();
                 win32_windows::start_outside_click_hook(hwnd);
                 window_intelligence::start_window_intelligence(hwnd, app.handle().clone());
+                win32_triad_system::start_triad_system_watcher(app.handle().clone());
+                win32_media::start_media_watcher(app.handle().clone());
+                win32_system::sync_run_at_startup_path_if_enabled();
                 reconcile_secondary_docks(app.handle());
                 // Edge-triggered wake for hidden WebView2: Chromium throttles JS setInterval
                 // after ShowWindow(SW_HIDE) during fullscreen or auto-hide, so push an explicit
@@ -848,8 +931,11 @@ pub fn run() {
                 tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed,
             ..
         } if label == "main" => {
+            win32_media::stop_media_watcher();
+            win32_triad_system::stop_triad_system_watcher();
             window_intelligence::stop_window_intelligence();
             dwm_preview::shutdown_preview_host();
+            win32_shell::set_preview_hwnd_raw(HWND(std::ptr::null_mut()));
             clear_cached_preview_session();
             win32_windows::stop_outside_click_hook();
             win32_shell::restore_shell_on_termination();
@@ -857,8 +943,11 @@ pub fn run() {
             app_handle.exit(0);
         }
         RunEvent::Exit => {
+            win32_media::stop_media_watcher();
+            win32_triad_system::stop_triad_system_watcher();
             window_intelligence::stop_window_intelligence();
             dwm_preview::shutdown_preview_host();
+            win32_shell::set_preview_hwnd_raw(HWND(std::ptr::null_mut()));
             clear_cached_preview_session();
             win32_windows::stop_outside_click_hook();
             win32_shell::restore_shell_on_termination();

@@ -4,8 +4,10 @@ import { emitTo, listen } from "@tauri-apps/api/event";
 import {
   DockAppItem,
   MotionProfile,
+  PreviewThemeConfig,
   PreviewWindowInfo,
 } from "../types";
+import { resolvePreviewBloomSpec } from "./MotionPresets";
 
 export type PreviewMachineState = "idle" | "pending_open" | "open" | "pending_close";
 
@@ -21,6 +23,7 @@ interface UsePreviewStateMachineOptions {
   reducedMotion: boolean;
   isLightBackdrop: boolean;
   isTopEdge: boolean;
+  theme?: PreviewThemeConfig;
   blocked: boolean; // true when customizerOpen, ctxMenu, isFullscreen, or !shouldShowDock
   onPreviewOpening?: () => void;
   onWindowClosed?: () => void;
@@ -61,11 +64,13 @@ export function usePreviewStateMachine({
   reducedMotion,
   isLightBackdrop,
   isTopEdge,
+  theme,
   blocked,
   onPreviewOpening,
   onWindowClosed,
 }: UsePreviewStateMachineOptions) {
   const [status, setStatus] = useState<PreviewMachineState>("idle");
+  const [originItemId, setOriginItemId] = useState<string | null>(null);
   const statusRef = useRef<PreviewMachineState>("idle");
   statusRef.current = status;
 
@@ -76,13 +81,18 @@ export function usePreviewStateMachine({
   const requestSeqRef = useRef(0);
   const openTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
+  const exitTimerRef = useRef<number | null>(null);
   const closingHwndsRef = useRef<Set<number>>(new Set());
+  const prevAnchorXRef = useRef<number | null>(null);
+  const prevAppKeyRef = useRef<string | null>(null);
+  const originXRef = useRef<number>(50);
 
   const optsRef = useRef({
     motionProfile,
     reducedMotion,
     isLightBackdrop,
     isTopEdge,
+    theme,
     onPreviewOpening,
     onWindowClosed,
   });
@@ -91,6 +101,7 @@ export function usePreviewStateMachine({
     reducedMotion,
     isLightBackdrop,
     isTopEdge,
+    theme,
     onPreviewOpening,
     onWindowClosed,
   };
@@ -107,6 +118,10 @@ export function usePreviewStateMachine({
       window.clearTimeout(closeTimerRef.current);
       closeTimerRef.current = null;
     }
+    if (exitTimerRef.current !== null) {
+      window.clearTimeout(exitTimerRef.current);
+      exitTimerRef.current = null;
+    }
   }, []);
 
   const dismissNow = useCallback(() => {
@@ -116,10 +131,15 @@ export function usePreviewStateMachine({
     pointerInDockIconRef.current = false;
     activeAnchorRef.current = null;
     activeWindowsRef.current = [];
+    prevAnchorXRef.current = null;
+    prevAppKeyRef.current = null;
+    originXRef.current = 50;
     closingHwndsRef.current.clear();
+    setOriginItemId(null);
     setStatus("idle");
     emitTo("preview", "preview-render", {
       open: false,
+      exiting: false,
       requestId: requestSeqRef.current,
       appTitle: "",
       processName: "",
@@ -131,6 +151,44 @@ export function usePreviewStateMachine({
     }).catch(() => {});
     invoke("hide_window_previews").catch(() => {});
   }, [clearTimers]);
+
+  const dismissAnimated = useCallback(() => {
+    const anchor = activeAnchorRef.current;
+    const wins = activeWindowsRef.current;
+    if (!anchor || wins.length === 0 || statusRef.current === "idle") {
+      dismissNow();
+      return;
+    }
+    clearTimers();
+    const exitSeq = ++requestSeqRef.current;
+    const bloom = resolvePreviewBloomSpec(
+      optsRef.current.motionProfile,
+      optsRef.current.reducedMotion,
+    );
+    setStatus("pending_close");
+    emitTo("preview", "preview-render", {
+      open: true,
+      exiting: true,
+      requestId: exitSeq,
+      appTitle: anchor.item.title || anchor.item.processName,
+      processName: anchor.item.processName,
+      iconDataUrl: anchor.item.iconDataUrl,
+      windows: wins,
+      motionProfile: optsRef.current.motionProfile,
+      reducedMotion: optsRef.current.reducedMotion,
+      isLightBackdrop: optsRef.current.isLightBackdrop,
+      isTopEdge: optsRef.current.isTopEdge,
+      theme: optsRef.current.theme,
+      originX: originXRef.current,
+      switchDirection: 0,
+      appSwitchKey: prevAppKeyRef.current ?? undefined,
+    }).catch(() => {});
+    exitTimerRef.current = window.setTimeout(() => {
+      exitTimerRef.current = null;
+      if (exitSeq !== requestSeqRef.current) return;
+      dismissNow();
+    }, bloom.exitMs);
+  }, [clearTimers, dismissNow]);
 
   const executeOpenOrRefresh = useCallback(
     async (anchor: PreviewHoverAnchor, seq: number) => {
@@ -155,13 +213,33 @@ export function usePreviewStateMachine({
         }
 
         optsRef.current.onPreviewOpening?.();
+        const appKey = (
+          anchor.item.exePath ||
+          anchor.item.processName ||
+          String(anchor.item.hwnd ?? "")
+        ).toLowerCase();
+        const switchDirection: -1 | 0 | 1 =
+          prevAppKeyRef.current &&
+          prevAppKeyRef.current !== appKey &&
+          prevAnchorXRef.current !== null
+            ? anchor.relIconCenterX > prevAnchorXRef.current
+              ? 1
+              : anchor.relIconCenterX < prevAnchorXRef.current
+                ? -1
+                : 0
+            : 0;
+        prevAppKeyRef.current = appKey;
+        prevAnchorXRef.current = anchor.relIconCenterX;
+
         activeAnchorRef.current = anchor;
         activeWindowsRef.current = liveWins;
         const size = computePreviewPanelSize(liveWins.length);
 
+        setOriginItemId(anchor.item.id);
         setStatus("open");
         const payload = {
           open: true,
+          exiting: false,
           requestId: seq,
           appTitle: anchor.item.title || anchor.item.processName,
           processName: anchor.item.processName,
@@ -171,13 +249,17 @@ export function usePreviewStateMachine({
           reducedMotion: optsRef.current.reducedMotion,
           isLightBackdrop: optsRef.current.isLightBackdrop,
           isTopEdge: optsRef.current.isTopEdge,
+          theme: optsRef.current.theme,
+          originX: originXRef.current,
+          switchDirection,
+          appSwitchKey: appKey,
         };
         // Cache BEFORE position_and_show_preview_window so a newly lazy-created PreviewWindowApp
         // always finds the active session on mount via get_latest_preview_session().
         await invoke("cache_preview_session", { payload }).catch(() => {});
         if (seq !== requestSeqRef.current) return;
 
-        await invoke("position_and_show_preview_window", {
+        const rect = await invoke<number[] | null>("position_and_show_preview_window", {
           relIconCenterX: anchor.relIconCenterX,
           relDockTop: anchor.relDockTop,
           relDockBottom: anchor.relDockBottom,
@@ -188,6 +270,10 @@ export function usePreviewStateMachine({
         if (seq !== requestSeqRef.current) {
           invoke("hide_window_previews").catch(() => {});
           return;
+        }
+        if (Array.isArray(rect) && rect.length >= 5 && Number.isFinite(rect[4])) {
+          originXRef.current = rect[4];
+          payload.originX = rect[4];
         }
 
         await emitTo("preview", "preview-render", payload);
@@ -211,13 +297,38 @@ export function usePreviewStateMachine({
         window.clearTimeout(closeTimerRef.current);
         closeTimerRef.current = null;
       }
+      if (exitTimerRef.current !== null) {
+        window.clearTimeout(exitTimerRef.current);
+        exitTimerRef.current = null;
+      }
 
       if (
         (statusRef.current === "open" || statusRef.current === "pending_close") &&
         sameAppKey(activeAnchorRef.current?.item ?? null, anchor.item)
       ) {
+        const wasExiting = statusRef.current === "pending_close";
         setStatus("open");
+        setOriginItemId(anchor.item.id);
         activeAnchorRef.current = anchor;
+        if (wasExiting && activeWindowsRef.current.length > 0) {
+          emitTo("preview", "preview-render", {
+            open: true,
+            exiting: false,
+            requestId: ++requestSeqRef.current,
+            appTitle: anchor.item.title || anchor.item.processName,
+            processName: anchor.item.processName,
+            iconDataUrl: anchor.item.iconDataUrl,
+            windows: activeWindowsRef.current,
+            motionProfile: optsRef.current.motionProfile,
+            reducedMotion: optsRef.current.reducedMotion,
+            isLightBackdrop: optsRef.current.isLightBackdrop,
+            isTopEdge: optsRef.current.isTopEdge,
+            theme: optsRef.current.theme,
+            originX: originXRef.current,
+            switchDirection: 0,
+            appSwitchKey: prevAppKeyRef.current ?? undefined,
+          }).catch(() => {});
+        }
         return;
       }
 
@@ -271,10 +382,10 @@ export function usePreviewStateMachine({
     closeTimerRef.current = window.setTimeout(() => {
       closeTimerRef.current = null;
       if (!pointerInsidePreviewRef.current) {
-        dismissNow();
+        dismissAnimated();
       }
     }, DISMISS_GRACE_DELAY_MS);
-  }, [dismissNow]);
+  }, [dismissAnimated]);
 
   // Dismiss immediately if dock hides / fullscreen / context menu / customizer opens
   useEffect(() => {
@@ -297,8 +408,9 @@ export function usePreviewStateMachine({
       reducedMotion,
       isLightBackdrop,
       isTopEdge,
+      theme,
     }).catch(() => {});
-  }, [motionProfile, reducedMotion, isLightBackdrop, isTopEdge]);
+  }, [motionProfile, reducedMotion, isLightBackdrop, isTopEdge, theme]);
 
   // Listen for actions emitted from the preview WebviewWindow
   useEffect(() => {
@@ -308,6 +420,31 @@ export function usePreviewStateMachine({
         if (closeTimerRef.current !== null) {
           window.clearTimeout(closeTimerRef.current);
           closeTimerRef.current = null;
+        }
+        if (exitTimerRef.current !== null) {
+          window.clearTimeout(exitTimerRef.current);
+          exitTimerRef.current = null;
+          if (activeAnchorRef.current && activeWindowsRef.current.length > 0) {
+            emitTo("preview", "preview-render", {
+              open: true,
+              exiting: false,
+              requestId: ++requestSeqRef.current,
+              appTitle:
+                activeAnchorRef.current.item.title ||
+                activeAnchorRef.current.item.processName,
+              processName: activeAnchorRef.current.item.processName,
+              iconDataUrl: activeAnchorRef.current.item.iconDataUrl,
+              windows: activeWindowsRef.current,
+              motionProfile: optsRef.current.motionProfile,
+              reducedMotion: optsRef.current.reducedMotion,
+              isLightBackdrop: optsRef.current.isLightBackdrop,
+              isTopEdge: optsRef.current.isTopEdge,
+              theme: optsRef.current.theme,
+              originX: originXRef.current,
+              switchDirection: 0,
+              appSwitchKey: prevAppKeyRef.current ?? undefined,
+            }).catch(() => {});
+          }
         }
         if (statusRef.current === "pending_close") {
           setStatus("open");
@@ -435,6 +572,7 @@ export function usePreviewStateMachine({
 
   return {
     previewStatus: status,
+    originItemId,
     onHoverAppIcon,
     onLeaveAppIcon,
     dismissPreview: dismissNow,

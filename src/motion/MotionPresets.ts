@@ -94,3 +94,84 @@ export function getPanelPreviewVariants(presets: ProfileMotionPresets, reducedMo
     transition: presets.panelPreviewTransition,
   };
 }
+
+export interface PreviewBloomSpec {
+  initialScale: number;
+  initialY: number;
+  exitScale: number;
+  exitY: number;
+  exitMs: number;
+  cardStaggerSec: number;
+  cardRevealY: number;
+  cardDurationSec: number;
+  dwmDelayMs: number;
+  spring: {
+    type: "spring" | "tween";
+    stiffness?: number;
+    damping?: number;
+    mass?: number;
+    duration?: number;
+  };
+}
+
+const PREVIEW_BLOOM_SPECS: Record<MotionProfileName, PreviewBloomSpec> = {
+  subtle: {
+    initialScale: 0.94,
+    initialY: 8,
+    exitScale: 0.955,
+    exitY: 6,
+    exitMs: 130,
+    cardStaggerSec: 0.018,
+    cardRevealY: 4,
+    cardDurationSec: 0.16,
+    dwmDelayMs: 65,
+    spring: { type: "spring", stiffness: 460, damping: 38, mass: 0.72 },
+  },
+  balanced: {
+    initialScale: 0.90,
+    initialY: 11,
+    exitScale: 0.935,
+    exitY: 8,
+    exitMs: 150,
+    cardStaggerSec: 0.026,
+    cardRevealY: 6,
+    cardDurationSec: 0.19,
+    dwmDelayMs: 75,
+    spring: { type: "spring", stiffness: 420, damping: 32, mass: 0.72 },
+  },
+  expressive: {
+    initialScale: 0.86,
+    initialY: 14,
+    exitScale: 0.915,
+    exitY: 10,
+    exitMs: 170,
+    cardStaggerSec: 0.032,
+    cardRevealY: 8,
+    cardDurationSec: 0.21,
+    dwmDelayMs: 85,
+    spring: { type: "spring", stiffness: 390, damping: 28, mass: 0.72 },
+  },
+};
+
+const REDUCED_PREVIEW_BLOOM: PreviewBloomSpec = {
+  initialScale: 1,
+  initialY: 0,
+  exitScale: 1,
+  exitY: 0,
+  exitMs: 90,
+  cardStaggerSec: 0,
+  cardRevealY: 0,
+  cardDurationSec: 0.10,
+  dwmDelayMs: 0,
+  spring: { type: "tween", duration: 0.11 },
+};
+
+export function resolvePreviewBloomSpec(
+  profileName: MotionProfileName,
+  reducedMotion: boolean,
+): PreviewBloomSpec {
+  if (reducedMotion) {
+    return REDUCED_PREVIEW_BLOOM;
+  }
+  return PREVIEW_BLOOM_SPECS[profileName] ?? PREVIEW_BLOOM_SPECS.expressive;
+}

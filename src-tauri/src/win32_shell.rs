@@ -118,7 +118,7 @@ fn last_restoration_report() -> &'static Mutex<Option<RestorationReport>> {
 }
 
 #[derive(Clone)]
-struct DockLayoutParams {
+pub(crate) struct DockLayoutParams {
     mode: String,
     edge: String,
     logical_width: i32,

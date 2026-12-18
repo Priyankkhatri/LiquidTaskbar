@@ -283,6 +283,7 @@ fn query_reg_sz_present(subkey: PCWSTR, value_name: PCWSTR) -> bool {
     }
 }
 
+#[allow(dead_code)]
 fn read_reg_sz_string(subkey: PCWSTR, value_name: PCWSTR) -> Option<String> {
     unsafe {
         let mut hkey = HKEY::default();

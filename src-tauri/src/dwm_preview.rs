@@ -312,6 +312,7 @@ pub fn compute_aspect_fit_rect(slot: RECT, src_w: i32, src_h: i32) -> RECT {
     }
 }
 
+#[allow(dead_code)]
 pub fn position_preview_window(
     dock_hwnd: HWND,
     preview_hwnd: HWND,

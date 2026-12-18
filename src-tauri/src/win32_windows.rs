@@ -668,6 +668,7 @@ pub(crate) fn collect_ordered_windows(self_hwnd: HWND) -> Vec<CollectedWindow> {
     }
 }
 
+#[allow(dead_code)]
 pub fn list_open_windows(self_hwnd: HWND) -> Vec<OpenWindowInfo> {
     collect_ordered_windows(self_hwnd)
         .into_iter()
@@ -869,6 +870,7 @@ pub fn is_point_outside_rect(pt: POINT, rect: RECT) -> bool {
     pt.x < rect.left || pt.x >= rect.right || pt.y < rect.top || pt.y >= rect.bottom
 }
 
+#[allow(dead_code)]
 pub fn is_point_in_rel_rects(rel_x: i32, rel_y: i32, rects: &[RECT]) -> bool {
     rects
         .iter()
